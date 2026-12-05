@@ -104,6 +104,35 @@ public sealed class CatalogueLossLoggingTests
         Assert.Equal(0, ledger.Count);
     }
 
+    [Fact]
+    public void ZeroSeries_ReachAListenerThatSubscribesLater()
+    {
+        _ = new PhantomRemovalLedger(); // constructor seeds before this listener exists
+        var seen = new List<(string Name, long Value, string Tags)>();
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (inst, l) =>
+        {
+            if (inst.Name.StartsWith("phantom_catalogue_", StringComparison.Ordinal) || inst.Name == "phantom_missing_item_requests_total")
+            {
+                l.EnableMeasurementEvents(inst);
+            }
+        };
+        listener.SetMeasurementEventCallback<long>((inst, value, tags, _) =>
+        {
+            lock (seen)
+            {
+                seen.Add((inst.Name, value, string.Join(",", tags.ToArray().Select(t => $"{t.Key}={t.Value}"))));
+            }
+        });
+        listener.Start();
+
+        PhantomRemovalLedger.SeedZeroSeries(); // what PhantomMetricsExporter does after subscribing
+
+        Assert.Contains(seen, m => m.Name == "phantom_catalogue_items_removed_total" && m.Value == 0 && m.Tags == "type=Season");
+        Assert.Contains(seen, m => m.Name == "phantom_catalogue_mass_removals_total" && m.Value == 0);
+        Assert.Contains(seen, m => m.Name == "phantom_missing_item_requests_total" && m.Value == 0 && m.Tags == "route=item,cause=removed_phantom");
+    }
+
     private static ItemChangeEventArgs Removed(BaseItem item) => new() { Item = item };
 
     private static (CatalogueRemovalMonitor Monitor, PhantomRemovalLedger Ledger, CapturingLogger<CatalogueRemovalMonitor> Log) NewMonitor(int threshold)

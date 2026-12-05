@@ -54,7 +54,6 @@ public sealed class PhantomRemovalLedger
     private static readonly string[] ItemTypes = { "Movie", "Series", "Season", "Episode", "Folder" };
     private static readonly string[] Routes = { "item", "playback_info", "video_stream", "audio_stream", "shows" };
     private static readonly string[] Causes = { "removed_phantom", "unknown" };
-    private static int _seeded;
 
     private readonly ConcurrentDictionary<Guid, RemovedItem> _items = new();
     private readonly Func<DateTimeOffset> _clock;
@@ -71,17 +70,14 @@ public sealed class PhantomRemovalLedger
     }
 
     /// <summary>
-    /// Create every counter series at 0 at startup. An alert on increase() needs a previous
-    /// sample; a series that is born at 1 makes the FIRST removal / 404 after a restart — the
-    /// case that matters most — invisible to it.
+    /// Publish every counter series at 0 (idempotent; never resets counts). An alert on
+    /// increase() needs a previous sample; a series born at 1 makes the FIRST removal / 404 after
+    /// a restart — the case that matters most — invisible to it. Synchronous OTel measurements are
+    /// not replayed to listeners that subscribe later, so <see cref="PhantomMetricsExporter"/> calls
+    /// this again right after its provider subscribes (same as SeedPlaybackOutcomes).
     /// </summary>
-    private static void SeedZeroSeries()
+    public static void SeedZeroSeries()
     {
-        if (System.Threading.Interlocked.Exchange(ref _seeded, 1) == 1)
-        {
-            return;
-        }
-
         foreach (var type in ItemTypes)
         {
             Removed.Add(0, new KeyValuePair<string, object?>("type", type));

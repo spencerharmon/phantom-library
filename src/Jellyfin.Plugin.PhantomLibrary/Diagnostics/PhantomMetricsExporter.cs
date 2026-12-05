@@ -111,6 +111,7 @@ public sealed class PhantomMetricsExporter : IHostedService, IDisposable
             _meterProvider = builder.Build();
             // The constructor's seed predates this subscription; counters do not replay it.
             PhantomFlowMetrics.SeedPlaybackOutcomes();
+            PhantomRemovalLedger.SeedZeroSeries();
 
             LogProvenance(_meterProvider, typeof(PhantomMetricsExporter).Assembly);
             _logger.LogInformation(
