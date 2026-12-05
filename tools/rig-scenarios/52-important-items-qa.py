@@ -326,7 +326,7 @@ def main():
             batch += check_materialised(jf, pdb, probe_user, timeout, nbytes)
             for r in batch:
                 r["target_name"] = name
-                if r["state"] not in ("ok", "healed"):
+                if r["state"] not in ("ok", "healed", "reattached"):
                     log(f"{name}: {r['kind']} {r.get('item') or r.get('target') or r['key']} -> {r['state']}")
             results += batch
     if not results:
