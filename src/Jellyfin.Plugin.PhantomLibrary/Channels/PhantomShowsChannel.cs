@@ -261,6 +261,12 @@ public sealed partial class PhantomShowsChannel
             return EmptyResult();
         }
 
+        if (parsed.Kind is ChannelItemId.KindSeries or ChannelItemId.KindSeason)
+        {
+            await PromoteSeriesOpenAsync(userId, parsed.TmdbId!.Value, parsed.Kind == ChannelItemId.KindSeason ? parsed.Season : null, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         return parsed.Kind switch
         {
             ChannelItemId.KindSeries =>
@@ -269,6 +275,38 @@ public sealed partial class PhantomShowsChannel
                 await GetEpisodesForSeasonAsync(userId, parsed.TmdbId!.Value, parsed.Season!.Value, cancellationToken).ConfigureAwait(false),
             _ => EmptyResult(),
         };
+    }
+
+    /// <summary>
+    /// p0-intent-bounded-probing series-open demand: a REAL user opening a
+    /// series/season folder promotes a bounded first-N episode set
+    /// (<see cref="PluginConfiguration.AvailabilitySeriesOpenEpisodes"/>) to
+    /// user priority; never-checked or dormant episodes become due now. A
+    /// userless (core refresh) or warmup enumeration is not user intent and
+    /// never promotes. Best effort: a promote failure never breaks the browse.
+    /// </summary>
+    private async Task PromoteSeriesOpenAsync(Guid userId, int seriesTmdb, int? season, CancellationToken ct)
+    {
+        if (userId == Guid.Empty || ChannelWarmupScope.IsActive)
+        {
+            return;
+        }
+
+        try
+        {
+            if (await IsHiddenForUserAsync(userId, seriesTmdb, ct).ConfigureAwait(false))
+            {
+                return;
+            }
+
+            var promoted = await _db.PromoteSeriesOpenAsync(seriesTmdb, season,
+                Math.Max(1, CurrentConfiguration().AvailabilitySeriesOpenEpisodes), DateTimeOffset.UtcNow, ct).ConfigureAwait(false);
+            _logger.LogDebug("Series open {Series} season={Season}: promoted {Count} episode(s)", seriesTmdb, season, promoted);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Series-open availability promotion failed for {Series}", seriesTmdb);
+        }
     }
 
     /// <inheritdoc />

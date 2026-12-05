@@ -327,6 +327,18 @@ def scenario(kind, root, server, candidate, backend, base_env, suite="playback",
             "PhantomBadgeVisibility": "AlwaysShow", "SourcePickerPreset": "gostream-default",
             "PhantomStubRoot": str(root / "phantom"), "GostreamMoviesRoot": str(root / "gostream/movies"),
             "GostreamShowsRoot": str(root / "gostream/tv"), "SuggestionsCatalogueMaxItems": "10"}
+        if suite == "intent":
+            # p0-intent-bounded-probing: quiescent real worker (ticked by the
+            # loopback control), budget 1/type, 2-episode series open, oracle.
+            oracle_port = port()
+            env["PHANTOM_RIG_ORACLE_PORT"] = str(oracle_port)
+            env["PHANTOM_RIG_ORACLE_LOG"] = str(root / "responses/oracle-requests.jsonl")
+            values.update(AvailabilityProbeEnabled="false", AvailabilityProbeMinIntervalSeconds="3600",
+                          AvailabilityProbeMaxIntervalSeconds="3600", AvailabilityMaxBatchSize="2",
+                          AvailabilityYieldToUserSeconds="0", SwarmHealthServiceUrl="",
+                          AvailabilityBackgroundBudgetPerType="1", AvailabilitySeriesOpenEpisodes="3",
+                          AvailabilityBackgroundEpisodesPerSeries="1", EpisodeReleaseDelayHours="0",
+                          TorrentioBaseUrl=f"http://127.0.0.1:{oracle_port}")
         if suite == "stale-candidate":
             oracle_port = port()
             env["PHANTOM_RIG_ORACLE_PORT"] = str(oracle_port)
@@ -351,8 +363,9 @@ def scenario(kind, root, server, candidate, backend, base_env, suite="playback",
             time.sleep(1)
         else:
             raise TimeoutError("gostream did not generate its real media fixtures")
-        if suite == "stale-candidate":
-            processes.append(start([sys.executable, TOOLS / "stale-candidate-oracle.py"], root / "logs/oracle.log", env))
+        if suite in ("stale-candidate", "intent"):
+            oracle = "stale-candidate-oracle.py" if suite == "stale-candidate" else "intent-oracle.py"
+            processes.append(start([sys.executable, TOOLS / oracle], root / "logs/oracle.log", env))
             wait_http(processes[-1], f"http://127.0.0.1:{oracle_port}", "/health")
         server_command = ["dotnet", server / "jellyfin.dll", "--datadir", root / "data", "--configdir", root / "config",
             "--cachedir", root / "cache", "--logdir", root / "logs", "--ffmpeg", env["PHANTOM_RIG_FFMPEG"]]
@@ -410,6 +423,7 @@ def scenario(kind, root, server, candidate, backend, base_env, suite="playback",
         env["RIG_NO_RESET"] = "1"
         script = "35-channel-e2e-playback.sh" if kind == "movie" else "36-channel-episode-e2e-playback.sh"
         command = ([sys.executable, TOOLS / "stale-candidate-scenario.py", kind] if suite == "stale-candidate"
+                   else [sys.executable, TOOLS / "p0-intent-scenario.py"] if suite == "intent"
                    else ["bash", TOOLS / script])
         with (root / "scenario.log").open("w"):
             proc = start(command, root / "scenario.log", env)
@@ -451,7 +465,7 @@ def main():
     parser.add_argument("--scenario", choices=("movie", "episode", "both"), default="both")
     parser.add_argument("--episode-web-queue", action="store_true",
                         help="episode: regular-user native queue + real jellyfin-web/Chromium Play (desktop+mobile)")
-    parser.add_argument("--suite", choices=("playback", "stale-candidate"), default="playback")
+    parser.add_argument("--suite", choices=("playback", "stale-candidate", "intent"), default="playback")
     args = parser.parse_args()
     artifacts = REPO / "artifacts"
     artifacts.mkdir(exist_ok=True)
@@ -469,9 +483,10 @@ def main():
             env.update(PHANTOM_WEB_QUEUE="1", PHANTOM_RIG_MEDIA_SECONDS="30")
             pinned_web(root, env)
         server, candidate = build(root, env)
-        control = build_availability_control(root, server, candidate, env) if args.suite == "stale-candidate" else None
+        control = build_availability_control(root, server, candidate, env) if args.suite in ("stale-candidate", "intent") else None
         failures = []
-        for kind in (("movie", "episode") if args.scenario == "both" else (args.scenario,)):
+        kinds = ("intent",) if args.suite == "intent" else (("movie", "episode") if args.scenario == "both" else (args.scenario,))
+        for kind in kinds:
             results.append({"scenario": kind, "backend": args.backend, "result": "failed"})
             try:
                 results[-1] = scenario(kind, root / kind, server, candidate, args.backend, env, args.suite, control)
@@ -485,7 +500,7 @@ def main():
                 print(f"SCENARIO_FAILED {kind}: {error}", file=sys.stderr, flush=True)
         if failures:
             raise AssertionError("; ".join(failures))
-        marker = "STALE_CANDIDATE_REPROBE_OK" if args.suite == "stale-candidate" else "PLAYBACK_PARITY_OK"
+        marker = {"stale-candidate": "STALE_CANDIDATE_REPROBE_OK", "intent": "P0_INTENT_PROBING_OK"}.get(args.suite, "PLAYBACK_PARITY_OK")
         print(f"{marker} backend={args.backend} " + " ".join(r["scenario"] + "=passed" for r in results), flush=True)
     finally:
         (root / "results.json").write_text(json.dumps(results, indent=2) + "\n")

@@ -44,7 +44,7 @@ RETURNING a.tmdb_id,a.type,a.season,a.episode,a.status,a.checked_at,a.next_check
     /// </summary>
     public async Task<IReadOnlyList<AvailabilityItemRow>> ClaimDueAvailabilityBatchAsync(
         string owner, TimeSpan leaseDuration, DateTimeOffset now, string policyHash,
-        int batchSize, CancellationToken ct, string? preferredType = null)
+        int batchSize, CancellationToken ct, string? preferredType = null, bool userOnly = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(owner);
         ArgumentException.ThrowIfNullOrWhiteSpace(policyHash);
@@ -56,7 +56,7 @@ RETURNING a.tmdb_id,a.type,a.season,a.episode,a.status,a.checked_at,a.next_check
         {
             for (var i = 0; i < batchSize; i++)
             {
-                var row = await ClaimDueAvailabilitySqliteAsync(owner, leaseDuration, now, policyHash, preferredType, ct).ConfigureAwait(false);
+                var row = await ClaimDueAvailabilitySqliteAsync(owner, leaseDuration, now, policyHash, preferredType, ct, userOnly).ConfigureAwait(false);
                 if (row is null) break;
                 result.Add(row);
             }
@@ -66,7 +66,10 @@ RETURNING a.tmdb_id,a.type,a.season,a.episode,a.status,a.checked_at,a.next_check
         await using var connection = (NpgsqlConnection)await OpenAsync(ct).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
         var types = preferredType is null ? new[] { "episode", "movie" } : new[] { preferredType };
-        for (var bucket = 0; bucket < AvailabilitySchedule.BucketCount && result.Count < batchSize; bucket++)
+        // userOnly (interactive preemption while the user is active): bucket 0
+        // only — priority >= 100 rows, never the background backlog.
+        var buckets = userOnly ? 1 : AvailabilitySchedule.BucketCount;
+        for (var bucket = 0; bucket < buckets && result.Count < batchSize; bucket++)
         {
             foreach (var type in types)
             {
@@ -145,10 +148,21 @@ AND lease_owner=@owner AND probe_generation=@generation";
     /// The cursor and changed rows commit together. Unlike claims this may wait
     /// for a row lock; cancellation rolls back BOTH work and cursor.
     /// </summary>
-    public async Task<int> RescheduleAvailabilityPolicyAsync(string policy, DateTimeOffset now, CancellationToken ct)
+    /// <remarks>
+    /// p0-intent-bounded-probing: the persisted sweep key is
+    /// <c>policy|IntentPolicyVersion</c>, so introducing (or revising) the
+    /// intent rules runs one gradual sweep even when the probe policy is
+    /// unchanged. Each slice (a) EVICTS legacy never-checked, unleased,
+    /// priority-0 background rows to dormant (they were enqueued by the old
+    /// pre-probe-everything producers), and (b) makes only NON-dormant rows
+    /// with a stale probe policy due — dormant records are never invalidated
+    /// into work. Per-row comparison is against the plain probe policy.
+    /// </remarks>
+    public async Task<int> RescheduleAvailabilityPolicyAsync(string probePolicy, DateTimeOffset now, CancellationToken ct)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(policy);
+        ArgumentException.ThrowIfNullOrWhiteSpace(probePolicy);
         if (Backend != PhantomDbBackend.Postgres) return 0;
+        var policy = ReschedulePolicyKey(probePolicy);
         await using var connection = (NpgsqlConnection)await OpenAsync(ct).ConfigureAwait(false);
         await using var tx = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
         async Task<object?> Sql(string sql, params (string Key, object Value)[] parameters)
@@ -185,17 +199,24 @@ WHERE (tmdb_id,type,season,episode) > (@tmdb,@type,@season,@episode)
 ORDER BY tmdb_id,type,season,episode LIMIT 256 FOR UPDATE
 ), changed AS (
 UPDATE availability_items a SET
-next_check_at=CASE WHEN probe_policy_hash IS DISTINCT FROM @policy THEN LEAST(next_check_at,@now) ELSE next_check_at END,
+next_check_at=CASE
+  WHEN a.checked_at IS NULL AND a.priority=0 AND a.next_check_at<@dormant AND (a.lease_until IS NULL OR a.lease_until<@now) THEN @dormant
+  WHEN a.next_check_at>=@dormant THEN a.next_check_at
+  WHEN a.probe_policy_hash IS DISTINCT FROM @rowPolicy THEN LEAST(a.next_check_at,@now)
+  ELSE a.next_check_at END,
 claim_bucket=claim_bucket FROM slice s
 WHERE a.tmdb_id=s.tmdb_id AND a.type=s.type AND a.season=s.season AND a.episode=s.episode
-AND (claim_bucket=-1 OR (probe_policy_hash IS DISTINCT FROM @policy AND next_check_at>@now)) RETURNING 1
+AND (claim_bucket=-1
+  OR (a.checked_at IS NULL AND a.priority=0 AND a.next_check_at<@dormant AND (a.lease_until IS NULL OR a.lease_until<@now))
+  OR (a.probe_policy_hash IS DISTINCT FROM @rowPolicy AND a.next_check_at>@now AND a.next_check_at<@dormant)) RETURNING 1
 )
 SELECT tmdb_id,type,season,episode,(SELECT count(*) FROM slice),(SELECT count(*) FROM changed)
 FROM slice ORDER BY tmdb_id DESC,type DESC,season DESC,episode DESC LIMIT 1", connection, tx))
         {
             command.Parameters.AddWithValue("tmdb", tmdb); command.Parameters.AddWithValue("type", type);
             command.Parameters.AddWithValue("season", season); command.Parameters.AddWithValue("episode", episode);
-            command.Parameters.AddWithValue("policy", policy); command.Parameters.AddWithValue("now", now.ToUnixTimeSeconds());
+            command.Parameters.AddWithValue("rowPolicy", probePolicy); command.Parameters.AddWithValue("now", now.ToUnixTimeSeconds());
+            command.Parameters.AddWithValue("dormant", DormantDue);
             await using var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
             if (await reader.ReadAsync(ct).ConfigureAwait(false))
             {

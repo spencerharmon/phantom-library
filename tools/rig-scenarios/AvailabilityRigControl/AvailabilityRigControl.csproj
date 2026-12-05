@@ -9,5 +9,6 @@
     <Reference Include="Jellyfin.Plugin.PhantomLibrary" HintPath="$(CandidateDir)/Jellyfin.Plugin.PhantomLibrary.dll" Private="false" />
     <Reference Include="MediaBrowser.Common" HintPath="$(ServerDir)/MediaBrowser.Common.dll" Private="false" />
     <Reference Include="MediaBrowser.Model" HintPath="$(ServerDir)/MediaBrowser.Model.dll" Private="false" />
+    <Reference Include="MediaBrowser.Controller" HintPath="$(ServerDir)/MediaBrowser.Controller.dll" Private="false" />
   </ItemGroup>
 </Project>

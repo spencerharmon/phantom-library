@@ -1,0 +1,51 @@
+name: p0-intent-probing
+on:
+  push:
+    branches: [main, bee-p0-intent-bounded-probing]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      runner_label:
+        description: Owned integration runner label
+        required: false
+        default: k8s
+        type: string
+jobs:
+  intent:
+    runs-on: ["${{ inputs.runner_label || 'k8s' }}"]
+    timeout-minutes: 120
+    container:
+      image: mcr.microsoft.com/dotnet/sdk:9.0.305-noble
+    env:
+      PHANTOM_PARITY_CONTAINER_RUNTIME: docker
+      PHANTOM_TEST_RESULTS: ${{ gitea.workspace }}/artifacts/p0-intent-probing
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Install isolated integration tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends nodejs git python3 curl patch docker.io ca-certificates xz-utils
+      - uses: actions/checkout@v4
+      - name: Real PostgreSQL intent/claims/worker (>4M rows), live REST intent rig and 35/36
+        run: ./scripts/tests/p0-intent-probing.test.sh
+      - name: Preserve every plan, timing, cache/hardware condition and parity receipt
+        if: always()
+        uses: actions/upload-artifact@v3
+        with:
+          name: p0-intent-probing
+          if-no-files-found: error
+          path: |
+            artifacts/p0-intent-probing/*.json
+            artifacts/p0-intent-probing/*.log
+            artifacts/p0-intent-probing/*.trx
+            artifacts/playback-parity-*/*.json
+            artifacts/playback-parity-*/*.log
+            artifacts/playback-parity-*/movie/*.json
+            artifacts/playback-parity-*/movie/logs/**
+            artifacts/playback-parity-*/movie/responses/**
+            artifacts/playback-parity-*/episode/*.json
+            artifacts/playback-parity-*/episode/logs/**
+            artifacts/playback-parity-*/episode/responses/**
+            artifacts/playback-parity-*/intent/*.json
+            artifacts/playback-parity-*/intent/logs/**
+            artifacts/playback-parity-*/intent/responses/**

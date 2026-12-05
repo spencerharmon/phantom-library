@@ -112,7 +112,10 @@ public class PluginConfiguration : BasePluginConfiguration
         AvailabilityMaxBatchSize = 1;
         AvailabilityLeaseMinutes = 15;
         AvailabilityBackgroundEpisodesPerSeries = 1;
-        AvailabilityDeferredEpisodeDays = 30;
+        AvailabilityBackgroundBudgetPerType = 500;
+        AvailabilitySeriesOpenEpisodes = 24;
+        AvailabilityDormantNegativeStreak = 6;
+        AvailabilityDormantTransientAttempts = 12;
         AvailabilityNoIndexerRetryHours = 24;
         AvailabilityYieldToUserSeconds = 20;
         AvailabilityTransientMaxAttempts = 8;
@@ -521,21 +524,49 @@ public class PluginConfiguration : BasePluginConfiguration
     public int AvailabilityLeaseMinutes { get; set; }
 
     /// <summary>
-    /// Number of representative episodes per series the BACKGROUND sweep
-    /// enqueues as immediately due on series expansion. The remaining
-    /// episodes are deferred (see <see cref="AvailabilityDeferredEpisodeDays"/>)
-    /// so a series does not flood the probe queue with one row per episode.
-    /// On-demand/user probes bypass this queue and can check any episode
-    /// immediately. Default 1 (breadth-first: one rep decides series visibility).
+    /// Number of representative episodes per series that series expansion
+    /// ADMITS to the background probe backlog (p0-intent-bounded-probing),
+    /// subject to <see cref="AvailabilityBackgroundBudgetPerType"/>. Every
+    /// other episode is retained as a DORMANT catalogue record (never due)
+    /// until user intent (series open, playback, favourite) promotes it.
+    /// Default 1 (breadth-first: one rep decides series visibility).
     /// </summary>
     public int AvailabilityBackgroundEpisodesPerSeries { get; set; }
 
     /// <summary>
-    /// How far into the future non-representative episodes are deferred at
-    /// series-expansion time so the background sweep stays breadth-first
-    /// instead of probing every episode. Default 30 days.
+    /// p0-intent-bounded-probing: per-type (movie/episode) ceiling on the
+    /// OUTSTANDING background probe backlog — rows admitted by catalogue
+    /// producers (discovery, favourite recommendations, series expansion)
+    /// that have not yet completed a definitive probe. Producers admit new
+    /// rows only while the outstanding count is below this budget; the rest
+    /// are retained dormant. Catalogue growth therefore cannot expand the
+    /// eligible backlog without bound. User-touched rows bypass the budget.
+    /// Default 500.
     /// </summary>
-    public int AvailabilityDeferredEpisodeDays { get; set; }
+    public int AvailabilityBackgroundBudgetPerType { get; set; }
+
+    /// <summary>
+    /// p0-intent-bounded-probing: number of episodes promoted to user
+    /// priority (and made due if never checked / dormant) when a user opens
+    /// a series or season folder. Bounded so a series open costs at most
+    /// this many probes, never the whole series. Default 24.
+    /// </summary>
+    public int AvailabilitySeriesOpenEpisodes { get; set; }
+
+    /// <summary>
+    /// p0-intent-bounded-probing aging: a background (non user-touched) row
+    /// whose consecutive confirmed-negative streak reaches this value is
+    /// evicted to dormant instead of re-entering the TTL cycle. User-touched
+    /// rows keep their bounded exponential TTL re-entry. Default 6.
+    /// </summary>
+    public int AvailabilityDormantNegativeStreak { get; set; }
+
+    /// <summary>
+    /// p0-intent-bounded-probing aging: a background row whose consecutive
+    /// non-definitive attempt count reaches this value is evicted to dormant
+    /// (releasing its budget slot) instead of retrying forever. Default 12.
+    /// </summary>
+    public int AvailabilityDormantTransientAttempts { get; set; }
 
     /// <summary>
     /// Long backoff applied when a probe reports that no enabled indexer can

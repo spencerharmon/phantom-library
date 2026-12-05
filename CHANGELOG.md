@@ -14,6 +14,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   orphan/non-TMDB channel items as unmeasured, so no NULL rating sorts first.
 
 ### Availability scheduling
+- **Intent-bounded probing (p0-intent-bounded-probing, 0.5.7.52).** Catalogue
+  growth no longer becomes probe work. Producers (discovery, favourite
+  recommendations, series expansion) admit new rows only within
+  `AvailabilityBackgroundBudgetPerType` (default 500 outstanding per type); the
+  rest — and every non-representative episode — are retained as DORMANT
+  records (never due, still searchable). User intent (details refresh,
+  materialise, favourite, and now opening a series/season folder: first
+  `AvailabilitySeriesOpenEpisodes`=24 episodes) makes dormant rows due ahead of
+  background work, including inside the user-yield window. Background
+  negatives (streak 6) and repeated transients (12 attempts) age to dormant.
+  One resumable 256-row/s rescheduler sweep (key `policy|intent-v1`) evicts the
+  legacy never-checked backlog after deploy; policy invalidation never touches
+  dormant rows. No schema change, no wipe. `AvailabilityDeferredEpisodeDays` is
+  removed (superseded by dormancy). See `docs/tasks/p0-intent-bounded-probing.md`.
 - PostgreSQL claims now use stored scheduling buckets and due-time keysets,
   bounded `FOR UPDATE SKIP LOCKED` batches, and atomic generation-fenced leases
   without the process-wide claim semaphore. The real worker starts up to four

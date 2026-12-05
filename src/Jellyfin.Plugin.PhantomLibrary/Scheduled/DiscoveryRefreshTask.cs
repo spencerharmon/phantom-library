@@ -383,7 +383,10 @@ public sealed class DiscoveryRefreshTask : IScheduledTask
             rows.Add(row);
         }
 
-        return await _db.UpsertCatalogueHitsAsync(rows, sourceMask, DateTimeOffset.UtcNow, ct).ConfigureAwait(false);
+        // p0-intent-bounded-probing: discovery admits new movies to the
+        // background probe backlog only within the configured budget.
+        return await _db.UpsertCatalogueHitsAsync(rows, sourceMask, DateTimeOffset.UtcNow, ct,
+            _configurationProvider()?.AvailabilityBackgroundBudgetPerType ?? PhantomDb.DefaultBackgroundBudgetPerType).ConfigureAwait(false);
     }
 
     private async Task<TmdbMetadataRow> BuildDiscoveryMetadataAsync(TmdbSearchHit hit, string type, string? language, CancellationToken ct)

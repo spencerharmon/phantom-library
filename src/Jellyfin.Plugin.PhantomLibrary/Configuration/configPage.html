@@ -251,6 +251,14 @@
                             <input id="AvailabilityMaxBatchSize" name="AvailabilityMaxBatchSize" type="number" min="1" is="emby-input" />
                         </div>
                         <div class="inputContainer">
+                            <label class="inputLabel inputLabelUnfocused" for="AvailabilityBackgroundBudgetPerType">Background probe backlog budget per type (catalogue growth beyond this stays dormant)</label>
+                            <input id="AvailabilityBackgroundBudgetPerType" name="AvailabilityBackgroundBudgetPerType" type="number" min="0" is="emby-input" />
+                        </div>
+                        <div class="inputContainer">
+                            <label class="inputLabel inputLabelUnfocused" for="AvailabilitySeriesOpenEpisodes">Episodes probed when a user opens a series</label>
+                            <input id="AvailabilitySeriesOpenEpisodes" name="AvailabilitySeriesOpenEpisodes" type="number" min="1" is="emby-input" />
+                        </div>
+                        <div class="inputContainer">
                             <label class="inputLabel inputLabelUnfocused" for="AvailabilityAvailableTtlDays">Available probe TTL days</label>
                             <input id="AvailabilityAvailableTtlDays" name="AvailabilityAvailableTtlDays" type="number" min="1" is="emby-input" />
                         </div>
@@ -325,6 +333,8 @@
                             document.querySelector('#AvailabilityProbeMinIntervalSeconds').value = cfg.AvailabilityProbeMinIntervalSeconds || 4;
                             document.querySelector('#AvailabilityProbeMaxIntervalSeconds').value = cfg.AvailabilityProbeMaxIntervalSeconds || 28;
                             document.querySelector('#AvailabilityMaxBatchSize').value = cfg.AvailabilityMaxBatchSize || 1;
+                            document.querySelector('#AvailabilityBackgroundBudgetPerType').value = cfg.AvailabilityBackgroundBudgetPerType ?? 500;
+                            document.querySelector('#AvailabilitySeriesOpenEpisodes').value = cfg.AvailabilitySeriesOpenEpisodes || 24;
                             document.querySelector('#AvailabilityAvailableTtlDays').value = cfg.AvailabilityAvailableTtlDays || 7;
                             document.querySelector('#AvailabilityUnavailableTtlDays').value = cfg.AvailabilityUnavailableTtlDays || 7;
                             Dashboard.hideLoadingMsg();
@@ -378,6 +388,8 @@
                             cfg.AvailabilityProbeMinIntervalSeconds = parseInt(document.querySelector('#AvailabilityProbeMinIntervalSeconds').value, 10);
                             cfg.AvailabilityProbeMaxIntervalSeconds = parseInt(document.querySelector('#AvailabilityProbeMaxIntervalSeconds').value, 10);
                             cfg.AvailabilityMaxBatchSize = parseInt(document.querySelector('#AvailabilityMaxBatchSize').value, 10);
+                            cfg.AvailabilityBackgroundBudgetPerType = Math.max(0, parseInt(document.querySelector('#AvailabilityBackgroundBudgetPerType').value, 10) || 0);
+                            cfg.AvailabilitySeriesOpenEpisodes = Math.max(1, parseInt(document.querySelector('#AvailabilitySeriesOpenEpisodes').value, 10) || 24);
                             cfg.AvailabilityAvailableTtlDays = parseInt(document.querySelector('#AvailabilityAvailableTtlDays').value, 10);
                             cfg.AvailabilityUnavailableTtlDays = parseInt(document.querySelector('#AvailabilityUnavailableTtlDays').value, 10);
                             ApiClient.updatePluginConfiguration(PluginId, cfg).then(function (r) {

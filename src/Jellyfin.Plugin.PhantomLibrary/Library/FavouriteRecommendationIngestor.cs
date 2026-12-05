@@ -122,7 +122,8 @@ public sealed class FavouriteRecommendationIngestor : IFavouriteRecommendationIn
             rows.Add(row);
         }
 
-        var write = await _db.UpsertCatalogueHitsAsync(rows, SourceFavouriteRecommendation, DateTimeOffset.UtcNow, ct).ConfigureAwait(false);
+        var write = await _db.UpsertCatalogueHitsAsync(rows, SourceFavouriteRecommendation, DateTimeOffset.UtcNow, ct,
+            _configurationProvider()?.AvailabilityBackgroundBudgetPerType ?? PhantomDb.DefaultBackgroundBudgetPerType).ConfigureAwait(false);
 
         _logger.LogInformation(
             "Favourite recommendations for {Type} {Tmdb}: candidates={Candidates} written={Seen} newCatalogue={Inserted} newAvailability={Avail} newSeriesExpansion={SeriesExpansion}",

@@ -2585,7 +2585,16 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
         return Convert.ToInt32(v, System.Globalization.CultureInfo.InvariantCulture);
     }
 
-    public async Task<CatalogueHitWriteResult> UpsertCatalogueHitsAsync(IReadOnlyList<TmdbMetadataRow> rows, int sourceMask, DateTimeOffset now, CancellationToken ct)
+    /// <summary>
+    /// Append-only catalogue upsert. p0-intent-bounded-probing: a NEW movie is
+    /// admitted to the background probe backlog (priority
+    /// <see cref="BackgroundAdmittedPriority"/>, due now) only while the
+    /// outstanding movie backlog is below <paramref name="backgroundBudget"/>;
+    /// otherwise it is retained DORMANT. A re-sighted dormant never-checked
+    /// movie is re-admitted under the same budget. Catalogue growth alone can
+    /// therefore never grow the eligible backlog past the budget.
+    /// </summary>
+    public async Task<CatalogueHitWriteResult> UpsertCatalogueHitsAsync(IReadOnlyList<TmdbMetadataRow> rows, int sourceMask, DateTimeOffset now, CancellationToken ct, int backgroundBudget = DefaultBackgroundBudgetPerType)
     {
         ArgumentNullException.ThrowIfNull(rows);
         await _writeLock.WaitAsync(ct).ConfigureAwait(false);
@@ -2593,6 +2602,8 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
         {
             await using var conn = await OpenAsync(ct).ConfigureAwait(false);
             await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            var movieBudget = Math.Max(0, backgroundBudget)
+                - await CountOutstandingBackgroundAsync(conn, tx, "movie", Math.Max(0, backgroundBudget), ct).ConfigureAwait(false);
             var seen = 0;
             var inserted = 0;
             var metadataInserted = 0;
@@ -2677,12 +2688,24 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
                 {
                     await using var cmd = conn.CreateCommand();
                     cmd.Transaction = tx;
+                    var admit = movieBudget > 0;
                     cmd.CommandText = _provider.TranslateUpsertSql(@"INSERT OR IGNORE INTO availability_items
-                        (tmdb_id, type, season, episode, status, next_check_at)
-                        VALUES (@tmdb,'movie',-1,-1,'unknown',@now);");
+                        (tmdb_id, type, season, episode, status, next_check_at, priority)
+                        VALUES (@tmdb,'movie',-1,-1,'unknown',@next,@priority);");
                     cmd.AddWithValue("@tmdb", row.TmdbId);
-                    cmd.AddWithValue("@now", nowUnix);
-                    availabilityInserted += await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    cmd.AddWithValue("@next", admit ? nowUnix : DormantDue);
+                    cmd.AddWithValue("@priority", admit ? BackgroundAdmittedPriority : 0);
+                    var created = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    availabilityInserted += created;
+                    if (created > 0 && admit)
+                    {
+                        movieBudget--;
+                    }
+                    else if (created == 0 && admit
+                        && await ReadmitDormantAsync(conn, tx, row.TmdbId, "movie", -1, -1, nowUnix, ct).ConfigureAwait(false) > 0)
+                    {
+                        movieBudget--;
+                    }
                 }
                 else
                 {
@@ -2729,7 +2752,7 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
     }
 
     // SQLite only. PostgreSQL never executes the legacy policy/NULL/CASE scan.
-    private async Task<AvailabilityItemRow?> ClaimDueAvailabilitySqliteAsync(string owner, TimeSpan leaseDuration, DateTimeOffset now, string policyHash, string? preferredType, CancellationToken ct)
+    private async Task<AvailabilityItemRow?> ClaimDueAvailabilitySqliteAsync(string owner, TimeSpan leaseDuration, DateTimeOffset now, string policyHash, string? preferredType, CancellationToken ct, bool userOnly = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(owner);
         ArgumentException.ThrowIfNullOrWhiteSpace(policyHash);
@@ -2745,12 +2768,12 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
             if (preferredEpisode)
             {
                 var cursor = await GetLongMetaInTransactionAsync(conn, sqliteTx, "availability.cursor.episode_series", ct).ConfigureAwait(false);
-                row = await TryReadDueEpisodeAfterCursorAsync(conn, sqliteTx, now, policyHash, cursor, ct).ConfigureAwait(false)
-                    ?? await TryReadDueEpisodeAfterCursorAsync(conn, sqliteTx, now, policyHash, null, ct).ConfigureAwait(false);
+                row = await TryReadDueEpisodeAfterCursorAsync(conn, sqliteTx, now, policyHash, cursor, ct, userOnly).ConfigureAwait(false)
+                    ?? await TryReadDueEpisodeAfterCursorAsync(conn, sqliteTx, now, policyHash, null, ct, userOnly).ConfigureAwait(false);
             }
             else
             {
-                row = await TryReadDueAvailabilityAsync(conn, sqliteTx, now, policyHash, preferredType, ct).ConfigureAwait(false);
+                row = await TryReadDueAvailabilityAsync(conn, sqliteTx, now, policyHash, preferredType, ct, userOnly).ConfigureAwait(false);
             }
 
             if (row is null)
@@ -2804,7 +2827,8 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
         DateTimeOffset now,
         string policyHash,
         string? preferredType,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool userOnly = false)
     {
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
@@ -2812,8 +2836,9 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
                    candidate_magnet,candidate_info_hash,{ResolvedSizeSql("candidate_size", "candidate_size_bytes", "candidate_")},candidate_seeders,
                    candidate_indexer,candidate_source,probe_generation,lease_owner,attempt_count,negative_streak
             FROM availability_items
-            WHERE (next_check_at <= @now OR probe_policy_hash IS NULL OR probe_policy_hash <> @policy)
+            WHERE (next_check_at <= @now OR ((probe_policy_hash IS NULL OR probe_policy_hash <> @policy) AND next_check_at < @dormant))
               AND (lease_until IS NULL OR lease_until < @now)
+              AND (@userOnly = 0 OR priority >= @user)
               AND (@preferred IS NULL OR type=@preferred)
             ORDER BY priority DESC,
                      CASE WHEN checked_at IS NULL THEN 0 WHEN status='available' THEN 1 WHEN status='unavailable' THEN 2 ELSE 3 END,
@@ -2821,6 +2846,9 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
             LIMIT 1;";
         cmd.AddWithValue("@now", now.ToUnixTimeSeconds());
         cmd.AddWithValue("@policy", policyHash);
+        cmd.AddWithValue("@dormant", DormantDue);
+        cmd.AddWithValue("@user", UserActivityPriority);
+        cmd.AddWithValue("@userOnly", userOnly ? 1 : 0);
         cmd.AddWithValue("@preferred", (object?)preferredType ?? DBNull.Value, DbType.String);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         return await r.ReadAsync(ct).ConfigureAwait(false) ? ReadAvailability(r) : null;
@@ -2832,7 +2860,8 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
         DateTimeOffset now,
         string policyHash,
         long? cursor,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool userOnly = false)
     {
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
@@ -2842,8 +2871,9 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
             FROM availability_items
             WHERE type='episode'
               AND (@cursor IS NULL OR tmdb_id > @cursor)
-              AND (next_check_at <= @now OR probe_policy_hash IS NULL OR probe_policy_hash <> @policy)
+              AND (next_check_at <= @now OR ((probe_policy_hash IS NULL OR probe_policy_hash <> @policy) AND next_check_at < @dormant))
               AND (lease_until IS NULL OR lease_until < @now)
+              AND (@userOnly = 0 OR priority >= @user)
             ORDER BY priority DESC,
                      tmdb_id ASC,
                      CASE WHEN checked_at IS NULL THEN 0 WHEN status='available' THEN 1 WHEN status='unavailable' THEN 2 ELSE 3 END,
@@ -2853,6 +2883,9 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
         cmd.AddWithValue("@cursor", (object?)cursor ?? DBNull.Value, DbType.Int64);
         cmd.AddWithValue("@now", now.ToUnixTimeSeconds());
         cmd.AddWithValue("@policy", policyHash);
+        cmd.AddWithValue("@dormant", DormantDue);
+        cmd.AddWithValue("@user", UserActivityPriority);
+        cmd.AddWithValue("@userOnly", userOnly ? 1 : 0);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         return await r.ReadAsync(ct).ConfigureAwait(false) ? ReadAvailability(r) : null;
     }
@@ -2999,7 +3032,8 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
         string? errorKind,
         string? errorMessage,
         CancellationToken ct,
-        int negativeStreak = 0)
+        int negativeStreak = 0,
+        int dormantNegativeStreak = int.MaxValue)
     {
         ArgumentNullException.ThrowIfNull(lease);
         ArgumentException.ThrowIfNullOrWhiteSpace(status);
@@ -3013,10 +3047,18 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
         {
             await using var conn = await OpenAsync(ct).ConfigureAwait(false);
             await using var cmd = conn.CreateCommand();
+            // p0-intent-bounded-probing: a completed BACKGROUND admission
+            // leaves the outstanding budget (priority 1 -> 0). A background
+            // row whose confirmed-negative streak reaches the aging threshold
+            // becomes dormant instead of re-entering the TTL cycle. User
+            // (>=100) and stale-reprobe (50) priorities are untouched, so
+            // user-touched rows keep TTL re-entry.
             cmd.CommandText = @"UPDATE availability_items SET
                     status=@status,
                     checked_at=@checked,
-                    next_check_at=@next,
+                    next_check_at=CASE WHEN @status='unavailable' AND @negStreak >= @dormantStreak AND priority < @user
+                        THEN @dormant ELSE @next END,
+                    priority=CASE WHEN priority < @stalePriority THEN 0 ELSE priority END,
                     candidate_magnet=@magnet,
                     candidate_info_hash=@hash,
                     candidate_size=@size,
@@ -3036,6 +3078,10 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
                 WHERE tmdb_id=@tmdb AND type=@type AND season=@season AND episode=@episode
                   AND lease_owner=@owner AND probe_generation=@generation;";
             cmd.AddWithValue("@negStreak", negativeStreak);
+            cmd.AddWithValue("@dormantStreak", Math.Max(1, dormantNegativeStreak));
+            cmd.AddWithValue("@user", UserActivityPriority);
+            cmd.AddWithValue("@dormant", DormantDue);
+            cmd.AddWithValue("@stalePriority", 50);
             cmd.AddWithValue("@status", status);
             cmd.AddWithValue("@checked", checkedAt.ToUnixTimeSeconds());
             cmd.AddWithValue("@next", nextCheckAt.ToUnixTimeSeconds());
@@ -3126,15 +3172,20 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
         }
     }
 
-    public async Task<bool> RescheduleAvailabilityTransientAsync(AvailabilityItemRow lease, DateTimeOffset nextCheckAt, string errorKind, string? errorMessage, CancellationToken ct)
+    public async Task<bool> RescheduleAvailabilityTransientAsync(AvailabilityItemRow lease, DateTimeOffset nextCheckAt, string errorKind, string? errorMessage, CancellationToken ct, int dormantAfterAttempts = int.MaxValue)
     {
         await _writeLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             await using var conn = await OpenAsync(ct).ConfigureAwait(false);
             await using var cmd = conn.CreateCommand();
+            // p0-intent-bounded-probing aging: a background row (priority
+            // < 100) that has burned dormantAfterAttempts consecutive
+            // non-definitive attempts is evicted to dormant and leaves the
+            // outstanding budget; user rows keep the bounded long backoff.
             cmd.CommandText = @"UPDATE availability_items SET
-                    next_check_at=@next,
+                    next_check_at=CASE WHEN attempt_count >= @dormantAttempts AND priority < @user THEN @dormant ELSE @next END,
+                    priority=CASE WHEN attempt_count >= @dormantAttempts AND priority < @user THEN 0 ELSE priority END,
                     last_error_kind=@errKind,
                     last_error_message=@errMsg,
                     lease_owner=NULL,
@@ -3142,6 +3193,9 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
                 WHERE tmdb_id=@tmdb AND type=@type AND season=@season AND episode=@episode
                   AND lease_owner=@owner AND probe_generation=@generation;";
             cmd.AddWithValue("@next", nextCheckAt.ToUnixTimeSeconds());
+            cmd.AddWithValue("@dormantAttempts", Math.Max(1, dormantAfterAttempts));
+            cmd.AddWithValue("@user", UserActivityPriority);
+            cmd.AddWithValue("@dormant", DormantDue);
             cmd.AddWithValue("@errKind", SanitizeError(errorKind, 64));
             cmd.AddWithValue("@errMsg", (object?)SanitizeError(errorMessage, 512) ?? DBNull.Value);
             cmd.AddWithValue("@tmdb", lease.TmdbId);
@@ -3171,9 +3225,17 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
         {
             await using var conn = await OpenAsync(ct).ConfigureAwait(false);
             await using var cmd = conn.CreateCommand();
-            cmd.CommandText = @"UPDATE availability_items SET priority=@priority
+            // p0-intent-bounded-probing: a user-touched never-checked or
+            // DORMANT row becomes due now (admission ahead of background
+            // work); a checked row inside its TTL keeps its TTL.
+            cmd.CommandText = @"UPDATE availability_items SET priority=@priority,
+                    next_check_at=CASE WHEN @priority >= @user AND (checked_at IS NULL OR next_check_at >= @dormant)
+                        AND next_check_at > @now THEN @now ELSE next_check_at END
                 WHERE tmdb_id=@tmdb AND type=@type AND season=@season AND episode=@episode;";
             cmd.AddWithValue("@priority", priority);
+            cmd.AddWithValue("@user", UserActivityPriority);
+            cmd.AddWithValue("@dormant", DormantDue);
+            cmd.AddWithValue("@now", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             cmd.AddWithValue("@tmdb", tmdbId);
             cmd.AddWithValue("@type", type);
             cmd.AddWithValue("@season", season);
@@ -3252,31 +3314,6 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
             cmd.AddWithValue("@priority", priority);
             cmd.AddWithValue("@now", now.ToUnixTimeSeconds());
             cmd.AddWithValue("@deadSwarmThreshold", DefaultDeadSwarmBrowsePruneThreshold);
-            return await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            _writeLock.Release();
-        }
-    }
-
-    /// <summary>
-    /// Raises (never lowers) the priority of every episode availability row of
-    /// a series so a user-initiated series-level request promotes its
-    /// representative (and any other) episodes ahead of the background
-    /// backlog. Returns the number of rows raised.
-    /// </summary>
-    public async Task<int> BumpSeriesAvailabilityPriorityAsync(int seriesTmdbId, int priority, CancellationToken ct)
-    {
-        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            await using var conn = await OpenAsync(ct).ConfigureAwait(false);
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = @"UPDATE availability_items SET priority=@priority
-                WHERE tmdb_id=@tmdb AND type='episode' AND priority<@priority;";
-            cmd.AddWithValue("@priority", priority);
-            cmd.AddWithValue("@tmdb", seriesTmdbId);
             return await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
         finally
@@ -3380,14 +3417,13 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
 
     /// <summary>
     /// Series/season-level counterpart to <see cref="PromoteForUserActivityAsync"/>:
-    /// raise every episode availability row of the series to
-    /// <see cref="UserActivityPriority"/> and stamp the user-activity marker.
-    /// Used by favourite ingest of a series/season favourite where the exact
-    /// episodes are materialised episode-by-episode.
+    /// BOUNDED promotion (<see cref="PromoteSeriesOpenAsync"/>, at most
+    /// <paramref name="limit"/> episodes — never the whole series) and stamp
+    /// the user-activity marker.
     /// </summary>
-    public async Task PromoteSeriesForUserActivityAsync(int seriesTmdbId, DateTimeOffset now, CancellationToken ct)
+    public async Task PromoteSeriesForUserActivityAsync(int seriesTmdbId, DateTimeOffset now, CancellationToken ct, int limit = 24)
     {
-        await BumpSeriesAvailabilityPriorityAsync(seriesTmdbId, UserActivityPriority, ct).ConfigureAwait(false);
+        await PromoteSeriesOpenAsync(seriesTmdbId, null, limit, now, ct).ConfigureAwait(false);
         await TouchUserActivityAsync(now, ct).ConfigureAwait(false);
     }
 
@@ -3472,18 +3508,19 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
         DateTimeOffset nextExpandAt,
         TimeSpan releaseDelay,
         int backgroundEpisodesPerSeries,
-        TimeSpan deferredEpisodeDelay,
-        CancellationToken ct)
+        CancellationToken ct,
+        int backgroundBudget = DefaultBackgroundBudgetPerType,
+        int seriesOpenEpisodes = 24)
     {
         ArgumentNullException.ThrowIfNull(lease);
         ArgumentNullException.ThrowIfNull(episodes);
         ArgumentNullException.ThrowIfNull(episodeIds);
 
-        // Breadth-first: only a small set of REPRESENTATIVE episodes per series
-        // is enqueued as immediately due; the rest are deferred far into the
-        // future so the background sweep does not probe every episode (the TV
-        // churn). Series visibility keys off the representative(s). On-demand /
-        // user probes bypass this queue and can check any episode immediately.
+        // p0-intent-bounded-probing: only a small set of REPRESENTATIVE episodes
+        // per series is ADMITTED to the background backlog, and only while the
+        // outstanding episode backlog is below the budget. Every other episode
+        // is retained DORMANT (never due, not outstanding work) until user
+        // intent — a series open, playback, favourite — promotes it.
         // Representatives are the earliest-aired real episodes, falling back to
         // the lowest season/episode when no air dates are known.
         var reps = SelectRepresentativeEpisodes(episodes, Math.Max(1, backgroundEpisodesPerSeries));
@@ -3492,6 +3529,8 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
         {
             await using var conn = await OpenAsync(ct).ConfigureAwait(false);
             await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            var episodeBudget = Math.Max(0, backgroundBudget)
+                - await CountOutstandingBackgroundAsync(conn, tx, "episode", Math.Max(0, backgroundBudget), ct).ConfigureAwait(false);
             foreach (var row in episodes)
             {
                 ct.ThrowIfCancellationRequested();
@@ -3533,33 +3572,32 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
                     await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
                 }
 
-                var nextCheck = ComputeEpisodeNextCheck(row.AirDate, now, releaseDelay);
-                if (!reps.Contains((row.Season, row.Episode)))
-                {
-                    // Non-representative: defer far into the future. Keep the
-                    // later of the computed (air-date-derived) time and the
-                    // deferral horizon so a not-yet-aired episode is never made
-                    // due earlier than its release-derived schedule.
-                    var deferred = now.Add(deferredEpisodeDelay);
-                    if (deferred > nextCheck)
-                    {
-                        nextCheck = deferred;
-                    }
-                }
-
+                // Representative within budget: admitted, due at its release
+                // boundary. Everything else: dormant catalogue record.
+                var admit = episodeBudget > 0 && reps.Contains((row.Season, row.Episode));
+                var nextCheck = admit ? ComputeEpisodeNextCheck(row.AirDate, now, releaseDelay).ToUnixTimeSeconds() : DormantDue;
                 await using (var cmd = conn.CreateCommand())
                 {
                     cmd.Transaction = tx;
                     cmd.CommandText = _provider.TranslateUpsertSql(@"INSERT OR IGNORE INTO availability_items
-                        (tmdb_id, type, season, episode, status, next_check_at)
-                        VALUES (@series,'episode',@season,@episode,'unknown',@next);");
+                        (tmdb_id, type, season, episode, status, next_check_at, priority)
+                        VALUES (@series,'episode',@season,@episode,'unknown',@next,@priority);");
                     cmd.AddWithValue("@series", row.SeriesTmdbId);
                     cmd.AddWithValue("@season", row.Season);
                     cmd.AddWithValue("@episode", row.Episode);
-                    cmd.AddWithValue("@next", nextCheck.ToUnixTimeSeconds());
-                    await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    cmd.AddWithValue("@next", nextCheck);
+                    cmd.AddWithValue("@priority", admit ? BackgroundAdmittedPriority : 0);
+                    var created = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    if (admit && (created > 0
+                        || await ReadmitDormantAsync(conn, tx, row.SeriesTmdbId, "episode", row.Season, row.Episode, now.ToUnixTimeSeconds(), ct).ConfigureAwait(false) > 0))
+                    {
+                        episodeBudget--;
+                    }
                 }
             }
+
+            // A user opened this series before its episodes existed.
+            await ApplySeriesOpenMarkerAsync(conn, tx, lease.SeriesTmdbId, seriesOpenEpisodes, now, ct).ConfigureAwait(false);
 
             await using (var cmd = conn.CreateCommand())
             {

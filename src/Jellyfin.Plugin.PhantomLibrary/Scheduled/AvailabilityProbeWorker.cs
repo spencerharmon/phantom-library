@@ -156,10 +156,12 @@ public sealed class AvailabilityProbeWorker : IHostedService, IDisposable
             }
 
             // Yield to user-initiated work: if a user-driven on-demand probe
-            // touched the activity marker very recently, back off this tick so
-            // the background sweep does not compete for the DB write lock /
-            // indexer budget while the user is actively driving. Reschedule at
-            // the slow (max) interval.
+            // touched the activity marker very recently, the BACKGROUND sweep
+            // (series expansion, stale promotion, policy sweep, background
+            // buckets) backs off at the slow (max) interval. p0-intent-bounded-
+            // probing: user-touched rows (priority >= 100) are still claimed so
+            // interactive admission completes ahead of background work instead
+            // of waiting out the yield window behind it.
             var yieldWindow = Math.Max(0, cfg.AvailabilityYieldToUserSeconds);
             if (yieldWindow > 0)
             {
@@ -167,6 +169,12 @@ public sealed class AvailabilityProbeWorker : IHostedService, IDisposable
                 if (lastActivity is { } activityAt
                     && DateTimeOffset.UtcNow - activityAt < TimeSpan.FromSeconds(yieldWindow))
                 {
+                    using (var userCts = CancellationTokenSource.CreateLinkedTokenSource(serviceStopping))
+                    {
+                        userCts.CancelAfter(TimeSpan.FromMinutes(Math.Max(1, cfg.AvailabilityLeaseMinutes)));
+                        await ProbeAvailabilityBatchAsync(cfg, Math.Min(4, Math.Max(1, cfg.AvailabilityMaxBatchSize)), userCts.Token, userOnly: true).ConfigureAwait(false);
+                    }
+
                     var backoff = TimeSpan.FromSeconds(Math.Max(1, cfg.AvailabilityProbeMaxIntervalSeconds));
                     _timer?.Change(backoff, backoff);
                     return;
@@ -231,6 +239,12 @@ public sealed class AvailabilityProbeWorker : IHostedService, IDisposable
         }
     }
 
+    // p0-intent-bounded-probing aging: every non-definitive reschedule carries
+    // the dormant-after-attempts threshold (background rows only).
+    private Task<bool> RescheduleTransientAsync(PluginConfiguration cfg, AvailabilityItemRow lease, DateTimeOffset nextCheckAt, string errorKind, string? errorMessage, CancellationToken ct)
+        => _db.RescheduleAvailabilityTransientAsync(lease, nextCheckAt, errorKind, errorMessage, ct,
+            Math.Max(1, cfg.AvailabilityDormantTransientAttempts));
+
     private Task<bool> ProbeOneAvailabilityAsync(PluginConfiguration cfg, CancellationToken ct)
         => ProbeOneAvailabilityAsync(cfg, preferredType: null, ct);
 
@@ -253,7 +267,7 @@ public sealed class AvailabilityProbeWorker : IHostedService, IDisposable
         return await ProbeLeasedAvailabilityAsync(cfg, lease, policyHash, now, ct).ConfigureAwait(false);
     }
 
-    internal async Task<int> ProbeAvailabilityBatchAsync(PluginConfiguration cfg, int count, CancellationToken ct)
+    internal async Task<int> ProbeAvailabilityBatchAsync(PluginConfiguration cfg, int count, CancellationToken ct, bool userOnly = false)
     {
         var now = DateTimeOffset.UtcNow;
         var policyHash = ComputePolicyHash(cfg);
@@ -263,13 +277,13 @@ public sealed class AvailabilityProbeWorker : IHostedService, IDisposable
         try
         {
             leases.AddRange(await _db.ClaimDueAvailabilityBatchAsync(_owner, duration, now, policyHash,
-                Math.Max(1, count / 2), ct, first).ConfigureAwait(false));
+                Math.Max(1, count / 2), ct, first, userOnly).ConfigureAwait(false));
             if (leases.Count < count)
                 leases.AddRange(await _db.ClaimDueAvailabilityBatchAsync(_owner, duration, now, policyHash,
-                    count - leases.Count, ct, first == "episode" ? "movie" : "episode").ConfigureAwait(false));
+                    count - leases.Count, ct, first == "episode" ? "movie" : "episode", userOnly).ConfigureAwait(false));
             if (leases.Count < count)
                 leases.AddRange(await _db.ClaimDueAvailabilityBatchAsync(_owner, duration, now, policyHash,
-                    count - leases.Count, ct, first).ConfigureAwait(false));
+                    count - leases.Count, ct, first, userOnly).ConfigureAwait(false));
             var probes = new List<Task>();
             foreach (var lease in leases) probes.Add(ProbeLeasedAvailabilityAsync(cfg, lease, policyHash, now, ct));
             await Task.WhenAll(probes).ConfigureAwait(false);
@@ -299,7 +313,8 @@ public sealed class AvailabilityProbeWorker : IHostedService, IDisposable
             // degenerate_query_skipped outcome (p13-degenerate-query-guard).
             if (meta is null || !meta.Year.HasValue)
             {
-                await _db.RescheduleAvailabilityTransientAsync(
+                await RescheduleTransientAsync(
+                    cfg,
                     lease,
                     ComputeTransientRetryAt(cfg, lease, now),
                     "missing_metadata",
@@ -333,7 +348,8 @@ public sealed class AvailabilityProbeWorker : IHostedService, IDisposable
                 }
 
                 var backoff = now.AddHours(Math.Max(1, cfg.AvailabilityNoIndexerRetryHours));
-                await _db.RescheduleAvailabilityTransientAsync(
+                await RescheduleTransientAsync(
+                    cfg,
                     lease,
                     backoff,
                     "no_capable_indexer",
@@ -353,7 +369,8 @@ public sealed class AvailabilityProbeWorker : IHostedService, IDisposable
                 var boundary = PhantomDb.ComputeEpisodeNextCheck(airDate, now, releaseDelay);
                 if (boundary > now)
                 {
-                    await _db.RescheduleAvailabilityTransientAsync(
+                    await RescheduleTransientAsync(
+                    cfg,
                         lease,
                         boundary,
                         "unreleased",
@@ -373,7 +390,8 @@ public sealed class AvailabilityProbeWorker : IHostedService, IDisposable
                 // PhantomMoviesChannel already uses for display so scheduling
                 // and UI agree on what "unreleased" means.
                 var boundary = new DateTimeOffset(meta.Year.Value, 1, 1, 0, 0, 0, TimeSpan.Zero);
-                await _db.RescheduleAvailabilityTransientAsync(
+                await RescheduleTransientAsync(
+                    cfg,
                     lease,
                     boundary,
                     "unreleased",
@@ -420,7 +438,8 @@ public sealed class AvailabilityProbeWorker : IHostedService, IDisposable
                             errorKind: null,
                             errorMessage: null,
                             ct,
-                            negativeStreak: negativeStreak).ConfigureAwait(false);
+                            negativeStreak: negativeStreak,
+                            dormantNegativeStreak: Math.Max(1, cfg.AvailabilityDormantNegativeStreak)).ConfigureAwait(false);
                         if (lease.Status == "available")
                         {
                             BumpFor(lease.Type);
@@ -434,7 +453,8 @@ public sealed class AvailabilityProbeWorker : IHostedService, IDisposable
                     }
 
                 case MagnetProbeOutcome.IndeterminateTransient:
-                    await _db.RescheduleAvailabilityTransientAsync(
+                    await RescheduleTransientAsync(
+                    cfg,
                         lease,
                         ComputeTransientRetryAt(cfg, lease, now),
                         probe.ErrorKind ?? "transient",
@@ -465,7 +485,8 @@ public sealed class AvailabilityProbeWorker : IHostedService, IDisposable
                         // Transient only moves next_check_at + records the error;
                         // it does not change status.
                         var backoff = now.AddHours(Math.Max(1, cfg.AvailabilityNoIndexerRetryHours));
-                        await _db.RescheduleAvailabilityTransientAsync(
+                        await RescheduleTransientAsync(
+                    cfg,
                             lease,
                             backoff,
                             probe.ErrorKind ?? "no_capable_indexer",
@@ -486,7 +507,8 @@ public sealed class AvailabilityProbeWorker : IHostedService, IDisposable
                         // long no-indexer backoff (not the 30-min transient
                         // cadence) and keep the status unchanged.
                         var backoff = now.AddHours(Math.Max(1, cfg.AvailabilityNoIndexerRetryHours));
-                        await _db.RescheduleAvailabilityTransientAsync(
+                        await RescheduleTransientAsync(
+                    cfg,
                             lease,
                             backoff,
                             MagnetSelector.DegenerateQuerySkippedKind,
@@ -509,7 +531,8 @@ public sealed class AvailabilityProbeWorker : IHostedService, IDisposable
         }
         catch (Exception ex)
         {
-            await _db.RescheduleAvailabilityTransientAsync(
+            await RescheduleTransientAsync(
+                    cfg,
                 lease,
                 ComputeTransientRetryAt(cfg, lease, DateTimeOffset.UtcNow),
                 "probe_exception",
@@ -732,8 +755,9 @@ public sealed class AvailabilityProbeWorker : IHostedService, IDisposable
                 now.AddDays(Math.Max(1, cfg.SeriesExpansionTtlDays)),
                 TimeSpan.FromHours(Math.Max(0, cfg.EpisodeReleaseDelayHours)),
                 Math.Max(1, cfg.AvailabilityBackgroundEpisodesPerSeries),
-                TimeSpan.FromDays(Math.Max(1, cfg.AvailabilityDeferredEpisodeDays)),
-                ct).ConfigureAwait(false);
+                ct,
+                Math.Max(0, cfg.AvailabilityBackgroundBudgetPerType),
+                Math.Max(1, cfg.AvailabilitySeriesOpenEpisodes)).ConfigureAwait(false);
             PhantomMetrics.SeriesExpansion("success");
             _logger.LogInformation("Series expansion complete tmdb={Tmdb} episodes={Episodes}", lease.SeriesTmdbId, rows.Count);
             return true;

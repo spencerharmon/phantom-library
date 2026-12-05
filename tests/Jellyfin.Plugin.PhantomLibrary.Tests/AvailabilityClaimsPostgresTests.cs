@@ -156,9 +156,12 @@ WHERE claim_bucket=-1 RETURNING 1) SELECT count(*) FROM changed"))!;
         {
             await Sql((string)typeof(PhantomDb).GetField("SchemaV10Sql", BindingFlags.Static | BindingFlags.NonPublic)!.GetRawConstantValue()!);
             await Sql("CREATE TABLE phantom_schema_meta(version integer NOT NULL); INSERT INTO phantom_schema_meta VALUES(999)");
-            await Sql($@"INSERT INTO availability_items(tmdb_id,type,season,episode,status,next_check_at,probe_policy_hash,lease_owner,lease_until)
+            // Checked rows (checked_at set): this clone exercises admission and
+            // policy churn; never-checked background eviction is proven by
+            // IntentBoundedProbingPostgresTests on its own 4M-row clone.
+            await Sql($@"INSERT INTO availability_items(tmdb_id,type,season,episode,status,checked_at,next_check_at,probe_policy_hash,lease_owner,lease_until)
 SELECT n,CASE WHEN n%2=0 THEN 'movie' ELSE 'episode' END,
-CASE WHEN n%2=0 THEN -1 ELSE 1 END,CASE WHEN n%2=0 THEN -1 ELSE 1 END,'unknown',
+CASE WHEN n%2=0 THEN -1 ELSE 1 END,CASE WHEN n%2=0 THEN -1 ELSE 1 END,'unknown',{Now.AddDays(-1).ToUnixTimeSeconds()},
 {Now.AddDays(1).ToUnixTimeSeconds()},'old',CASE WHEN n%5=0 THEN 'old-color' ELSE NULL END,
 CASE WHEN n%5=0 THEN {Now.AddMinutes(10).ToUnixTimeSeconds()} ELSE NULL END FROM generate_series(1,600) n");
             using var db = PhantomDb.CreatePostgres(_dsn);
@@ -170,7 +173,7 @@ CASE WHEN n%5=0 THEN {Now.AddMinutes(10).ToUnixTimeSeconds()} ELSE NULL END FROM
             using var restarted = PhantomDb.CreatePostgres(_dsn);
             for (var i = 3; i <= 5; i++) Assert.Equal(0, await restarted.RescheduleAvailabilityPolicyAsync("C", Now.AddSeconds(i), default));
             Assert.Equal(0, await Sql("SELECT scanning FROM availability_reschedule"));
-            Assert.Equal("C", await Sql("SELECT policy FROM availability_reschedule"));
+            Assert.Equal(PhantomDb.ReschedulePolicyKey("C"), await Sql("SELECT policy FROM availability_reschedule"));
             Assert.Equal(999, await Sql("SELECT version FROM phantom_schema_meta"));
             Assert.Equal(120L, await Sql($"SELECT count(*) FROM availability_items WHERE lease_owner='old-color' AND claim_due={Now.AddMinutes(10).ToUnixTimeSeconds()}"));
             var claimed = new List<AvailabilityItemRow>();
@@ -330,9 +333,19 @@ CASE WHEN n%5=0 THEN {Now.AddMinutes(10).ToUnixTimeSeconds()} ELSE NULL END FROM
 
     private async Task PolicyChurn(PhantomDb db, DateTimeOffset clock)
     {
-        // A stable already-admitted slice writes no catalogue rows. A change
-        // advances, never resets, the persisted cursor while a sweep is active.
-        Assert.Equal(0, await db.RescheduleAvailabilityPolicyAsync("stable", clock, default)); // already projected prefix, no stale policies
+        // A stable already-admitted slice changes no POLICY rows. The intent
+        // sweep (p0-intent-bounded-probing) additionally evicts never-checked
+        // unleased priority-0 background rows to dormant: predicted in SQL
+        // before the slice, never assumed. A change advances, never resets,
+        // the persisted cursor while a sweep is active.
+        var cursor0 = (int)(await Sql("SELECT cursor_tmdb FROM availability_reschedule WHERE id=1"))!;
+        var predictedEvict = (long)(await Sql($@"SELECT count(*) FROM (SELECT * FROM availability_items WHERE (tmdb_id,type,season,episode) >
+ (SELECT cursor_tmdb,cursor_type,cursor_season,cursor_episode FROM availability_reschedule WHERE id=1)
+ ORDER BY tmdb_id,type,season,episode LIMIT 256) s WHERE checked_at IS NULL AND priority=0 AND next_check_at<{PhantomDb.DormantDue}
+ AND (lease_until IS NULL OR lease_until<{clock.ToUnixTimeSeconds()})"))!;
+        Assert.InRange(predictedEvict, 1, 256);
+        Assert.Equal((int)predictedEvict, await db.RescheduleAvailabilityPolicyAsync("stable", clock, default));
+        Assert.True((int)(await Sql("SELECT cursor_tmdb FROM availability_reschedule WHERE id=1"))! > cursor0);
         var count = await db.RescheduleAvailabilityPolicyAsync("new-A", clock.AddSeconds(1), default);
         Assert.InRange(count, 1, 256);
         var cursor = (int)(await Sql("SELECT cursor_tmdb FROM availability_reschedule WHERE id=1"))!;

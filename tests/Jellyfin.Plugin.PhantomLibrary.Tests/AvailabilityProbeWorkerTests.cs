@@ -645,7 +645,6 @@ public sealed class AvailabilityProbeWorkerTests : IDisposable
         await SeedSeriesAsync(db, 99000300);
         var cfg = Config();
         cfg.AvailabilityBackgroundEpisodesPerSeries = 1;
-        cfg.AvailabilityDeferredEpisodeDays = 30;
         var tmdb = new Mock<ITmdbClient>(MockBehavior.Loose);
         tmdb.Setup(t => t.GetSeriesAsync(99000300, It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new TmdbSeriesDetails(
@@ -677,10 +676,10 @@ public sealed class AvailabilityProbeWorkerTests : IDisposable
         // The single due episode is the earliest aired (S1E1).
         var repNext = await ReadEpisodeNextCheckAsync(99000300, 1, 1);
         Assert.True(DateTimeOffset.FromUnixTimeSeconds(repNext) <= now.AddMinutes(1));
-        // Siblings deferred well into the future (>= ~29 days out).
-        var sibNext = await ReadEpisodeNextCheckAsync(99000300, 1, 2);
-        Assert.True(DateTimeOffset.FromUnixTimeSeconds(sibNext) >= now.AddDays(29),
-            "non-representative episodes must be deferred");
+        // p0-intent-bounded-probing: siblings are retained DORMANT catalogue
+        // records (never due), not a 30-day deferred backlog that re-floods.
+        Assert.Equal(PhantomDb.DormantDue, await ReadEpisodeNextCheckAsync(99000300, 1, 2));
+        Assert.Equal(PhantomDb.DormantDue, await ReadEpisodeNextCheckAsync(99000300, 1, 3));
     }
 
     [Fact]
