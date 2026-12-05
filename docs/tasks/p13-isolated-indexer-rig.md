@@ -70,21 +70,43 @@ It holds names/references, never credential values:
    proxies, remapping tags. Proves: owned Service ClusterIP ≠ shared, owned key
    rejected by shared Prowlarr, shared key rejected by owned, fault host reachable
    from the owned Prowlarr pod (nonce over curl).
-5. Override ONLY the inactive pod's `ProwlarrBaseUrl`/`ProwlarrApiKey` (via a
-   port-forward to that exact pod), verify all other settings unchanged. A new
-   URL+key is a new `ProwlarrIndexerDirectory` cache key → the first search does
-   fresh discovery; the TTL and shared health are untouched. The launcher issues
-   no search, so the callback must register its fault before its first refresh.
-6. Callback with `P13_CONFIG` (0600 temp file). Watchdog every 5s: routing
-   fingerprint, active snapshot, inactive pod UID/Ready, owned override still
-   effective. Drift → SIGTERM/SIGKILL the callback group, run fails.
-7. Cleanup (always; SIGINT/SIGTERM trapped): guarded restore — only if BOTH owned
-   values are still effective, writes originals into the CURRENT config
-   (concurrent unrelated edits preserved); foreign values are never overwritten
-   (fail, journal retained). Deletes only `indexer_health` rows keyed by the
-   owned URL (`IndexerHealthGate.Key` prefix), deletes owned resources and
-   verifies absence, removes the journal, re-checks invariants. Any failure →
-   exit 3 `cleanup-failed`.
+5. **Synchronous gate** (`verify_bound("before override")`): re-resolve roles
+   (active/inactive colours + fingerprint), active snapshot, inactive pod UID,
+   full CD binding (DLL exec + recomputed delivery key), loaded plugin version,
+   and that the inactive owned fields still equal the journaled originals. A
+   blue↔green swap, rollout, re-delivery or owned-field edit during the slow
+   provisioning is refused here, BEFORE any plugin write or callback.
+6. Override ONLY the inactive pod's owned fields `ProwlarrBaseUrl`,
+   `ProwlarrApiKey`, `ProwlarrIndexerDiscoveryTtlMinutes=1` (port-forward to that
+   exact pod). The config is **re-read immediately before the POST** and only the
+   owned fields are replaced, so unrelated edits made during preparation are
+   preserved. `override_attempted` is set BEFORE the POST: a write committed
+   server-side whose response is lost is reconciled by cleanup, never treated as
+   unapplied. Post-write read verifies owned values and unrelated fields.
+   **Why the TTL is owned:** the plugin's `ProwlarrIndexerDirectory` is keyed by
+   URL+key, which is fixed for the run (the P13 harness requires the plugin URL to
+   equal `prowlarr_internal_url`). Any background search on the inactive pod can
+   populate it before the callback registers its fault, hiding the fault for the
+   production TTL (15 min) — the observed live miss. The plugin clamps the TTL to
+   ≥1 min, so 1 bounds callback-time discovery to ~60 s plus a refresh; the
+   harness's 90 s bounded warmup and the smoke's 2-min warmup cover it. Shared
+   health is never cleared.
+7. `verify_bound("before callback")` (owned values effective), then the callback
+   with `P13_CONFIG` (0600 temp file). Watchdog every 5s (cheap form: roles,
+   active snapshot, inactive pod UID, delivery annotation, owned values). Drift →
+   SIGTERM/SIGKILL the callback group, run fails. After the callback exits, a
+   **synchronous full `verify_bound("after callback")`** runs before success is
+   accepted, so drift caused just before a fast exit cannot pass.
+8. Cleanup (always; SIGINT/SIGTERM trapped): if the override was ATTEMPTED,
+   guarded restore against the CURRENT config — each owned field must equal our
+   owned value (restored) or the original (left); anything else is foreign and is
+   never overwritten. Reconnects to the current pod of the journaled colour for
+   up to 180 s. **If restore is not proven, the owned Prowlarr, its health rows
+   and the journal are RETAINED** (the inactive consumer may still point at it)
+   and the run exits 3; `--recover` finishes it. Otherwise deletes only
+   `indexer_health` rows keyed by the owned URL (`IndexerHealthGate.Key` prefix),
+   deletes owned resources and verifies absence, removes the journal, re-checks
+   invariants. Any failure → exit 3 `cleanup-failed`.
 
 Exit: 0 pass, 1 fail (cleanup clean), 3 cleanup failed. Receipt (0600, no
 secrets): roles, binding, isolation facts, upstreams, invariants before/after,
@@ -93,11 +115,20 @@ cleanup steps.
 ## Known limits
 
 - Jellyfin plugin config POST has no compare-and-swap: a concurrent edit landing
-  in the single GET→POST round trip of override/restore cannot be excluded; the
-  post-write read detects owned-field and unrelated-field divergence and fails.
+  in the single GET→POST round trip of override/restore (milliseconds; the GET is
+  immediately before the POST) cannot be excluded; the post-write read detects
+  owned-field and unrelated-field divergence and fails. Likewise a role swap in
+  the window between `verify_bound("before override")` and the POST is detected
+  by `verify_bound("before callback")` and the final invariant check, not
+  prevented.
+- Production may run an older plugin without `ProwlarrIndexerDiscoveryTtlMinutes`;
+  only the INACTIVE consumer must have it (refused before mutation otherwise).
 - Prowlarr runs its live connection test even with `forceSave`; definitions whose test fails from the owned instance (e.g. Cloudflare-solver timeouts) are reported in `failed_connection_test`, never faked present. At least one real upstream must be accepted.
-- The live smoke issues one real `refresh=true` source search on the inactive
-  colour (as any dev-host user would), which writes candidate rows through the
+- The live smoke issues real `refresh=true` source searches on the inactive
+  colour (as any dev-host user would): one BEFORE registering its probe (so the
+  directory is deliberately pre-populated), then a bounded warmup loop until the
+  probe receives a plugin search (requests carrying `q`/`imdbid`; Prowlarr's own
+  caps/test/RSS requests do not count). Candidate rows are written through the
   normal plugin path.
 - A pod restart during the run is drift (fail) even if the PVC keeps the override;
   restore reconnects to the current pod of the journaled colour.

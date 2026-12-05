@@ -16,15 +16,19 @@ Lifecycle (tools/ci/p13-isolated-indexer-rig is the entrypoint):
    API key, copy the shared plane's enabled credential-free upstream definitions
    (credentials never read or logged), prove the fault listener address is
    reachable from that Prowlarr, prove key/endpoint isolation from the shared
-   plane, then override ONLY the inactive plugin's ProwlarrBaseUrl/ApiKey.
-   A fresh URL+key is a fresh plugin directory-cache key, so the first search
-   performs fresh discovery; shared health is never cleared.
+   plane, synchronously re-verify roles/active workload/inactive CD binding and
+   the inactive config, then override ONLY the inactive plugin's owned fields
+   (ProwlarrBaseUrl/ApiKey + a 1-minute discovery TTL) on the config re-read
+   immediately before the POST. Shared health is never cleared.
 5. Run the caller command with ``P13_CONFIG`` (the P13 harness contract) while a
-   watchdog detects role/rollout/config drift and terminates the callback.
-6. ``finally``: guarded restore (only if our owned values are still present;
-   unrelated settings are preserved from the CURRENT config), delete rig-keyed
-   health rows only, delete owned resources and verify absence, re-check
-   production invariants. Any cleanup failure fails the run closed.
+   watchdog detects role/rollout/config drift and terminates the callback; a
+   synchronous full re-verification gates success after the callback exits.
+6. ``finally``: if the override was ATTEMPTED (even with a lost response), guarded
+   restore of owned values only (foreign values never overwritten; unrelated
+   settings preserved from the CURRENT config). Unproven restore retains the owned
+   Prowlarr + journal (exit 3). Otherwise delete rig-keyed health rows only, delete
+   owned resources and verify absence, re-check production invariants. Any
+   cleanup failure fails the run closed.
 """
 import base64
 import contextlib
@@ -54,7 +58,14 @@ OWNER_LABEL = "acceptance.phantom-library/p13-rig"
 JOURNAL = "p13-isolated-indexer-rig-journal"
 ANN_PROVENANCE = "phantom-library.cd/provenance"
 ANN_DELIVERY = "phantom-library.cd/verified-delivery"
-OWNED_FIELDS = ("ProwlarrBaseUrl", "ProwlarrApiKey")
+# Fields the rig owns on the INACTIVE consumer only. The discovery TTL is owned too:
+# the plugin's directory cache is keyed by URL+key (fixed for the run, and the P13
+# harness requires the plugin URL to equal prowlarr_internal_url exactly), so a
+# background search that populates it before the callback registers its fault would
+# otherwise hide that fault for the production TTL (15 min). The plugin clamps the
+# TTL to >= 1 minute, so 1 makes callback-time discovery converge within 60 s.
+OWNED_FIELDS = ("ProwlarrBaseUrl", "ProwlarrApiKey", "ProwlarrIndexerDiscoveryTtlMinutes")
+RIG_DISCOVERY_TTL_MINUTES = 1
 # Callback contract keys owned by the launcher; site passthrough may not override them.
 RESERVED = {"jellyfin_url", "jellyfin_token", "production_jellyfin_url", "production_jellyfin_token",
             "rig_server_id", "plugin_version", "prowlarr_url", "prowlarr_internal_url",
@@ -335,7 +346,10 @@ class Jellyfin:
 
     def config(self):
         cfg = http(self.url + f"/Plugins/{PLUGIN_ID}/Configuration", headers=self.h)
-        require(isinstance(cfg, dict) and all(f in cfg for f in OWNED_FIELDS), "plugin configuration lacks Prowlarr fields")
+        # Only URL/key are universal: production may run an older plugin without the
+        # TTL. The INACTIVE consumer's TTL presence is enforced at capture (_run).
+        require(isinstance(cfg, dict) and all(f in cfg for f in ("ProwlarrBaseUrl", "ProwlarrApiKey")),
+                "plugin configuration lacks Prowlarr fields")
         return cfg
 
     def write_config(self, cfg):
@@ -428,7 +442,11 @@ class Rig:
         self.report = {"run_id": self.run_id, "started_at": _now(), "result": "fail", "cleanup": {}, "invariants": {}}
         self.stack = contextlib.ExitStack()
         self.journal_taken = False
-        self.override_applied = False
+        # Set BEFORE the override POST is sent: a committed write whose response is
+        # lost must still be reconciled (restored) and never treated as unapplied.
+        self.override_attempted = False
+        self.restore_proven = False
+        self.restore_deadline = 180
         self.resources_created = False
         self.drift = None
         self.child = None
@@ -501,7 +519,7 @@ class Rig:
     def take_journal(self, binding, original):
         body = {"run_id": self.run_id, "colour": binding["colour"], "pod_uid": binding["uid"],
                 "original": {f: original[f] for f in OWNED_FIELDS},
-                "owned": {"ProwlarrBaseUrl": self.owned_url, "ProwlarrApiKey": self.rig_key},
+                "owned": self.owned_values(),
                 "expires_at": int(time.time()) + self.timeout + 1800}
         obj = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
                "metadata": {"name": JOURNAL, "namespace": self.ns, "labels": {OWNER_LABEL: "journal"}},
@@ -691,33 +709,56 @@ class Rig:
         return (svc or {}).get("spec", {}).get("clusterIP")
 
     # -- guarded config override ----------------------------------------
-    def override(self, jf, original):
-        new = dict(original)
-        new.update(ProwlarrBaseUrl=self.owned_url, ProwlarrApiKey=self.rig_key)
+    def owned_values(self):
+        return {"ProwlarrBaseUrl": self.owned_url, "ProwlarrApiKey": self.rig_key,
+                "ProwlarrIndexerDiscoveryTtlMinutes": RIG_DISCOVERY_TTL_MINUTES}
+
+    def override(self, jf):
+        """Write ONLY the owned fields onto the CURRENT inactive config.
+
+        The config is re-read immediately before the POST (never the copy captured
+        before slow provisioning), so concurrent unrelated edits are preserved; any
+        owned field that no longer equals the journaled original is foreign and the
+        override is refused. ``override_attempted`` is set BEFORE sending: a write
+        committed server-side whose response is lost is reconciled by cleanup.
+        """
+        cur = jf.config()
+        changed = [f for f in OWNED_FIELDS if cur.get(f) != self.original[f]]
+        require(not changed, f"inactive plugin owned settings changed since preparation ({changed}); refusing override")
+        new = dict(cur)
+        new.update(self.owned_values())
+        self.override_attempted = True
         jf.write_config(new)
-        self.override_applied = True
         after = jf.config()
-        require(after["ProwlarrBaseUrl"] == self.owned_url and after["ProwlarrApiKey"] == self.rig_key,
+        require(all(after.get(f) == v for f, v in self.owned_values().items()),
                 "inactive plugin did not accept the owned Prowlarr override")
         require({k: v for k, v in after.items() if k not in OWNED_FIELDS}
-                == {k: v for k, v in original.items() if k not in OWNED_FIELDS},
-                "override changed unrelated plugin settings")
+                == {k: v for k, v in cur.items() if k not in OWNED_FIELDS},
+                "override changed unrelated plugin settings (concurrent edit in the GET->POST window)")
 
     @staticmethod
     def guarded_restore(jf, original, owned):
-        """Restore ONLY if our owned values are still effective; preserve everything else."""
+        """Restore ONLY fields still holding our owned value; preserve everything else.
+
+        Each owned field must currently equal either our owned value (restore it) or
+        the original (leave it). Anything else is a foreign edit: refuse, so cleanup
+        fails closed with the journal retained. Fields missing from an older journal
+        are ignored.
+        """
         cur = jf.config()
-        mine = all(cur[f] == owned[f] for f in OWNED_FIELDS)
-        already = all(cur[f] == original[f] for f in OWNED_FIELDS)
-        if already:
+        fields = [f for f in OWNED_FIELDS if f in original and f in owned]
+        foreign = [f for f in fields if cur.get(f) not in (owned[f], original[f])]
+        require(not foreign, f"inactive plugin Prowlarr settings changed concurrently ({foreign}); "
+                "refusing to overwrite foreign values")
+        todo = [f for f in fields if cur.get(f) != original[f]]
+        if not todo:
             return "already-original"
-        require(mine, "inactive plugin Prowlarr settings changed concurrently; refusing to overwrite foreign values")
         new = dict(cur)
-        for f in OWNED_FIELDS:
+        for f in todo:
             new[f] = original[f]
         jf.write_config(new)
         after = jf.config()
-        require(all(after[f] == original[f] for f in OWNED_FIELDS), "restore did not take effect")
+        require(all(after.get(f) == original[f] for f in fields), "restore did not take effect")
         require({k: v for k, v in after.items() if k not in OWNED_FIELDS}
                 == {k: v for k, v in cur.items() if k not in OWNED_FIELDS}, "restore changed unrelated settings")
         return "restored"
@@ -729,18 +770,38 @@ class Rig:
         require(len(ready) == 1, f"no unique Ready {colour} Jellyfin pod")
         return ready[0]
 
-    # -- watchdog --------------------------------------------------------
-    def watchdog(self, pinned, binding, jf, stop):
+    # -- synchronous safety gate + watchdog -----------------------------
+    def verify_bound(self, stage, jf, expect_owned, full=True):
+        """Prove, NOW, that roles/active workload/inactive delivery+pod and the inactive
+        config still match what was pinned. Called synchronously immediately before the
+        override, before the callback starts and after it exits (``full``: re-exec the
+        DLL hash and recompute the delivery key); the watchdog runs the cheap form."""
+        pinned, binding = self.pinned, self.binding
+        roles = self.roles()
+        require(roles["active"] == pinned["active"] and roles["idle"] == pinned["idle"],
+                f"{stage}: roles changed (active={roles['active']}, inactive={roles['idle']})")
+        require(roles["fingerprint"] == pinned["fingerprint"], f"{stage}: live routing/roles changed")
+        require(self.active_snapshot(roles) == pinned["active_snapshot"], f"{stage}: active workload changed")
+        pod = self.jellyfin_for(binding["colour"], self.admin_token)
+        require(pod["metadata"]["uid"] == binding["uid"], f"{stage}: inactive pod was replaced (rollout)")
+        if full:
+            now = self.idle_binding(roles)
+            require(now["delivery_key"] == binding["delivery_key"] and now["uid"] == binding["uid"],
+                    f"{stage}: inactive CD delivery binding changed")
+            require(jf.plugin_version() == binding["version"], f"{stage}: loaded inactive plugin version changed")
+        else:
+            hr = self.kube.get("helmrelease", f"{self.rel}-{binding['colour']}")
+            require((hr["metadata"].get("annotations") or {}).get(ANN_DELIVERY) == binding["delivery_key"],
+                    f"{stage}: inactive CD delivery attestation changed")
+        cfg = jf.config()
+        want = self.owned_values() if expect_owned else self.original
+        bad = [f for f in OWNED_FIELDS if cfg.get(f) != want[f]]
+        require(not bad, f"{stage}: inactive plugin owned settings are not as expected ({bad})")
+
+    def watchdog(self, jf, stop):
         while not stop.wait(self.watchdog_interval):
             try:
-                roles = self.roles()
-                require(roles["fingerprint"] == pinned["fingerprint"], "live routing/roles changed during the run")
-                require(self.active_snapshot(roles) == pinned["active_snapshot"], "active workload changed during the run")
-                pod = self.jellyfin_for(binding["colour"], self.admin_token)
-                require(pod["metadata"]["uid"] == binding["uid"], "inactive pod was replaced (rollout) during the run")
-                cfg = jf.config()
-                require(cfg["ProwlarrBaseUrl"] == self.owned_url and cfg["ProwlarrApiKey"] == self.rig_key,
-                        "inactive plugin Prowlarr override was changed during the run")
+                self.verify_bound("watchdog", jf, expect_owned=True, full=False)
             except Exception as e:  # noqa: BLE001 - any failure to prove safety is drift
                 self.drift = str(e)
                 log(f"DRIFT: {e}; terminating callback")
@@ -816,6 +877,8 @@ class Rig:
         rig_server_id, prod_server_id = jf.server_id(), prod.server_id()
         prod_cfg = prod.config()
         original = jf.config()
+        missing = [f for f in OWNED_FIELDS if f not in original]
+        require(not missing, f"inactive plugin configuration lacks owned fields {missing} (plugin too old for the rig)")
         self.original = {f: original[f] for f in OWNED_FIELDS}
         for cfg_url in (original["ProwlarrBaseUrl"], prod_cfg["ProwlarrBaseUrl"]):
             require(not (urllib.parse.urlsplit(cfg_url).hostname or "").startswith("p13rig-"),
@@ -852,8 +915,14 @@ class Rig:
         self.probe_fault_reach(fhost, rig_pod)
         self.report["fault_host_reachable"] = True
 
-        self.override(jf, original)
-        self.report["override"] = {"colour": binding["colour"], "pod_uid": binding["uid"], "applied": True}
+        # Synchronous gate immediately before the ONLY plugin write: a role flip / host
+        # swap / inactive rollout / CD re-delivery / owned-field edit during slow
+        # provisioning is refused here, before any write or callback.
+        self.verify_bound("before override", jf, expect_owned=False)
+        self.override(jf)
+        self.verify_bound("before callback", jf, expect_owned=True)
+        self.report["override"] = {"colour": binding["colour"], "pod_uid": binding["uid"], "applied": True,
+                                   "discovery_ttl_minutes": RIG_DISCOVERY_TTL_MINUTES}
 
         config = dict(site.get("acceptance") or {})
         config.update(jellyfin_url=idle_url, jellyfin_token=self.admin_token, production_jellyfin_url=prod_url,
@@ -870,7 +939,7 @@ class Rig:
             json.dump(config, fh)
         env = {**os.environ, "P13_CONFIG": path, "P13_RIG_RUN_ID": self.run_id}
         stop = threading.Event()
-        wd = threading.Thread(target=self.watchdog, args=(pinned, binding, jf, stop), daemon=True)
+        wd = threading.Thread(target=self.watchdog, args=(jf, stop), daemon=True)
         log(f"rig ready ({self.run_id}); running callback")
         self.child = subprocess.Popen(self.command, env=env, start_new_session=True)
         wd.start()
@@ -886,6 +955,9 @@ class Rig:
             self._kill_child()
         self.report["callback_exit"] = code
         require(self.drift is None, f"drift detected: {self.drift}")
+        # Synchronous final validation: a callback that triggers drift and exits before
+        # the next watchdog tick must not produce a passing receipt.
+        self.verify_bound("after callback", jf, expect_owned=True)
         require(code == 0, f"callback exited {code}")
         self.report["result"] = "pass"
         return EXIT_OK
@@ -903,11 +975,21 @@ class Rig:
                 log(f"CLEANUP FAILED {name}: {e}")
 
         self._kill_child()
-        if self.override_applied:
+        if self.override_attempted:
+            # Attempted, not "acknowledged": a committed POST whose response was lost is
+            # reconciled from the effective config (restore only owned values).
             step("restore_inactive_config", self._restore_with_reconnect)
+            self.restore_proven = not str(c["restore_inactive_config"]).startswith("FAILED")
+        else:
+            self.restore_proven = True
         if self.resources_created:
-            step("health_rows", lambda: self._delete_health_rows(self.binding_pod_for_cleanup()))
-            step("owned_resources", self._delete_owned)
+            if self.restore_proven:
+                step("health_rows", lambda: self._delete_health_rows(self.binding_pod_for_cleanup()))
+                step("owned_resources", self._delete_owned)
+            else:
+                # The inactive consumer may still point at the owned Prowlarr: never
+                # delete it out from under it. Journal is retained below for --recover.
+                c["health_rows"] = c["owned_resources"] = "RETAINED: inactive config restore unproven; run --recover"
         if self.journal_taken:
             if ok:
                 step("journal", lambda: self.kube.delete("secret", JOURNAL))
@@ -924,9 +1006,10 @@ class Rig:
         return self.jellyfin_for(self.binding["colour"], self.admin_token)["metadata"]["name"]
 
     def _restore_with_reconnect(self):
-        owned = {"ProwlarrBaseUrl": self.owned_url, "ProwlarrApiKey": self.rig_key}
-        deadline, last = time.monotonic() + 180, None
-        while time.monotonic() < deadline:
+        owned = self.owned_values()
+        deadline, last, first = time.monotonic() + self.restore_deadline, None, True
+        while first or time.monotonic() < deadline:
+            first = False
             try:
                 try:
                     return self.guarded_restore(self.jf, self.original, owned)
@@ -942,7 +1025,7 @@ class Rig:
                 if "changed concurrently" in str(e):
                     raise
                 last = e
-                time.sleep(5)
+                time.sleep(max(0.0, min(5.0, deadline - time.monotonic())))
         raise RigError(f"could not restore inactive plugin config: {last}")
 
     def _delete_health_rows(self, pod):

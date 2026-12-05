@@ -22,12 +22,15 @@ import textwrap
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.parse
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "tools", "ci"))
 import p13_isolated_indexer_rig as m  # noqa: E402
 
+SMOKE = os.path.join(HERE, "..", "..", "tools", "ci", "p13-isolated-indexer-rig-smoke")
 FIXTURE = json.load(open(os.path.join(HERE, "fixtures", "p13-rig-routing.json")))
 NS, REL = "media", "phantom-library"
 REPO = "registry.example.com/images/jellyfin-phantom"
@@ -80,9 +83,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class FakeJellyfin:
+    """Jellyfin + Phantom plugin double. ``Sources?refresh=true`` models the real
+    ProwlarrIndexerDirectory: a process-wide cache keyed by URL+key, refreshed only
+    after ProwlarrIndexerDiscoveryTtlMinutes (scaled by ``minute_seconds``)."""
+
     def __init__(self, version, cfg):
         self.version, self.cfg, self.lock = version, cfg, threading.Lock()
         self.writes = 0
+        self.fail_writes = 0          # next N POSTs fail with 500 and are NOT applied
+        self.resolve = None           # plugin ProwlarrBaseUrl -> FakeProwlarr app
+        self.minute_seconds = 60.0
+        self.directory = None         # (key, [indexer rows], fetched_at)
+        self.fetch_log = []           # names discovered per directory fetch
 
     def handle(self, method, path, headers, body):
         p = urllib.parse.urlsplit(path).path
@@ -95,11 +107,37 @@ class FakeJellyfin:
         if p == f"/Plugins/{m.PLUGIN_ID}/Configuration":
             with self.lock:
                 if method == "POST":
+                    if self.fail_writes:
+                        self.fail_writes -= 1
+                        return 500, None
                     self.cfg = copy.deepcopy(body)
                     self.writes += 1
                     return 204, None
                 return 200, copy.deepcopy(self.cfg)
+        if p == "/Channels":
+            return 200, {"Items": [{"Id": "ch-movies", "Name": "Phantom Movies"}]}
+        if p == "/Channels/ch-movies/Items":
+            return 200, {"Items": [{"Name": "Night of the Living Dead", "ProviderIds": {"Tmdb": "10331"}}]}
+        if p.startswith("/Plugins/PhantomLibrary/Items/") and p.endswith("/Sources"):
+            return 200, {"Candidates": self.search_sources()}
         return 404, None
+
+    def search_sources(self):
+        with self.lock:
+            cfg = copy.deepcopy(self.cfg)
+        url, key = cfg["ProwlarrBaseUrl"].rstrip("/"), cfg["ProwlarrApiKey"]
+        app = self.resolve(url)
+        ttl = cfg["ProwlarrIndexerDiscoveryTtlMinutes"] * self.minute_seconds
+        now = time.monotonic()
+        d = self.directory
+        if d is None or d[0] != url + "\n" + key or now >= d[2] + ttl:
+            rows = [r for r in app.indexers if r.get("enable")]
+            self.directory = d = (url + "\n" + key, rows, now)
+            self.fetch_log.append(sorted(r["name"] for r in rows))
+        out = []
+        for row in d[1]:
+            out += app.search_indexer(row["id"], "Night of the Living Dead 1968")
+        return out
 
 
 class FakeProwlarr:
@@ -124,6 +162,10 @@ class FakeProwlarr:
             return 200, [{"id": 1, "name": "Standard"}]
         if p == "/api/v1/config/host":
             return 200, {"apiKey": self.key_fn(), "port": 9696}
+        if p == "/api/v1/indexer" and method == "POST" and body.get("implementation") == "Torznab":
+            f = {x["name"]: x.get("value") for x in body["fields"]}
+            # Prowlarr's save-time test: a real caps request to the indexer.
+            urllib.request.urlopen(f["baseUrl"] + f["apiPath"] + "?t=caps", timeout=5).read()
         if p in coll:
             if method == "POST":
                 if body.get("name") == self.reject_name:
@@ -133,11 +175,29 @@ class FakeProwlarr:
                 coll[p].append(row)
                 return 201, row
             return 200, copy.deepcopy(coll[p])
+        if p == "/api/v1/search":
+            return 200, [{"title": "Night of the Living Dead 1968", "indexer": "PublicOne"}]
+        if p == "/api/v1/indexer/schema":
+            return 200, [{"id": 0, "name": "Generic Torznab", "implementation": "Torznab", "fields": [
+                field("baseUrl", ""), field("apiPath", "/api"), field("apiKey", "", "apiKey")]}]
         if p.startswith("/api/v1/indexer/") and method == "DELETE":
             ident = int(p.rsplit("/", 1)[1])
             self.indexers[:] = [r for r in self.indexers if r["id"] != ident]
             return 200, None
         return 404, None
+
+
+def _search_indexer(self, ident, q):
+    """Prowlarr's per-indexer Torznab proxy (what the plugin searches)."""
+    row = next(r for r in self.indexers if r["id"] == ident)
+    if row.get("implementation") != "Torznab":
+        return []
+    f = {x["name"]: x.get("value") for x in row["fields"]}
+    urllib.request.urlopen(f["baseUrl"] + f["apiPath"] + "?t=search&q=" + urllib.parse.quote(q), timeout=5).read()
+    return []
+
+
+FakeProwlarr.search_indexer = _search_indexer
 
 
 def field(name, value, privacy="normal"):
@@ -183,12 +243,16 @@ class FakeKube:
         base_cfg = {"ProwlarrBaseUrl": "http://prowlarr:9696", "ProwlarrApiKey": SHARED_KEY,
                     "IndexerSearchBudgetMs": 10000, "ProwlarrIndexerDiscoveryTtlMinutes": 15, "Unrelated": "keep"}
         idle_cfg = dict(base_cfg, ProwlarrBaseUrl="http://prowlarr.media.svc:9696/")  # DNS-alias spelling, same key
-        self.jf_active = FakeJellyfin("0.5.4.0", base_cfg)
+        # Production may run an OLDER plugin: no discovery-TTL field (as observed live).
+        active_cfg = {k: v for k, v in base_cfg.items() if k != "ProwlarrIndexerDiscoveryTtlMinutes"}
+        self.jf_active = FakeJellyfin("0.5.4.0", active_cfg)
         self.jf_idle = FakeJellyfin(VERSION, idle_cfg)
         self.srv_active, self.srv_idle = JSONServer(self.jf_active), JSONServer(self.jf_idle)
         self.shared = FakeProwlarr(lambda: SHARED_KEY, SHARED_INDEXERS, SHARED_PROXIES, [{"id": 1, "label": "flaresolverr"}])
         self.srv_shared = JSONServer(self.shared)
         self.rig_servers = {}
+        self.rig_apps = {}
+        self.jf_idle.resolve = self.resolve_prowlarr
         self.services = {"prowlarr": SHARED_IP}
         self.owned_ip_override = None
         self.secrets = {"admin": {"token": ADMIN}, "prowlarr-apikey": {"ProwlarrApiKey": SHARED_KEY}}
@@ -282,8 +346,31 @@ class FakeKube:
                    "status": {"phase": "Running", "containerStatuses": [{"name": "prowlarr", "ready": True}]}}
             self.objs[("pod", name + "-pod")] = pod
             run = labels[m.RUN_LABEL]
-            self.rig_servers[run] = JSONServer(FakeProwlarr(lambda r=run: self._rig_key(r)))
+            self.rig_apps[run] = FakeProwlarr(lambda r=run: self._rig_key(r))
+            self.rig_servers[run] = JSONServer(self.rig_apps[run])
         return obj
+
+    def resolve_prowlarr(self, url):
+        host = urllib.parse.urlsplit(url).hostname or ""
+        run = host.split(".")[0]
+        if run in self.rig_apps and ("service", run) in self.objs:
+            return self.rig_apps[run]
+        if host.split(".")[0] == "prowlarr":
+            return self.shared
+        raise m.RigError(f"plugin Prowlarr URL does not resolve: {url}")
+
+    def swap_hosts(self):
+        """A VALID blue<->green promotion: apex and dev hosts trade Ingresses."""
+        for ing in self.ingress["items"]:
+            for rule in ing["spec"]["rules"]:
+                if rule["host"] == FIXTURE["prod_host"]:
+                    rule["host"] = "__dev__"
+                elif rule["host"] == FIXTURE["dev_host"]:
+                    rule["host"] = FIXTURE["prod_host"]
+        for ing in self.ingress["items"]:
+            for rule in ing["spec"]["rules"]:
+                if rule["host"] == "__dev__":
+                    rule["host"] = FIXTURE["dev_host"]
 
     def _rig_key(self, run):
         sec = self.objs.get(("secret", run))
@@ -370,6 +457,9 @@ CALLBACK = textwrap.dedent('''
         url = os.environ["P13_TEST_SHARED_URL"] + "/api/v1/indexer/1"
         call(url, "DELETE", headers={"X-Api-Key": os.environ["P13_TEST_SHARED_KEY"]})
         sys.exit(0)
+    if mode == "replace-pod-exit":
+        open(os.path.join(ctl, "replace-pod"), "w").close()
+        sys.exit(0)
     if mode in ("flip", "replace-pod"):
         open(os.path.join(ctl, mode), "w").close()
     if mode == "sigterm":
@@ -395,8 +485,10 @@ class RigTests(unittest.TestCase):
 
     def run_rig(self, mode, site=None, **kw):
         receipt = os.path.join(self.tmp, f"receipt-{mode}-{time.monotonic_ns()}.json")
-        rig = m.Rig(site or SITE, self.kube, [sys.executable, self.cb, mode], timeout=kw.get("timeout", 20),
-                    receipt=receipt, delivery_wait=0, watchdog_interval=0.2, ready_timeout=5)
+        command = kw.get("command") or [sys.executable, self.cb, mode]
+        rig = m.Rig(site or SITE, self.kube, command, timeout=kw.get("timeout", 20),
+                    receipt=receipt, delivery_wait=0, watchdog_interval=kw.get("watchdog_interval", 0.2), ready_timeout=5)
+        rig.restore_deadline = kw.get("restore_deadline", 5)
         old = signal.signal(signal.SIGTERM, lambda s, f: (_ for _ in ()).throw(KeyboardInterrupt(s)))
         try:
             rc = rig.execute()
@@ -509,6 +601,165 @@ class RigTests(unittest.TestCase):
         self.assertEqual(rc, m.EXIT_CLEANUP)
         self.assertIn("shared_prowlarr", rep["cleanup"]["production_invariants"])
         self.assertNotEqual(rep["invariants"]["before"]["shared_prowlarr"], rep["invariants"]["after"]["shared_prowlarr"])
+
+    # ---- review rework: ambiguous writes, preparation-time edits/drift -----
+    def callback_ran(self):
+        return os.path.exists(os.path.join(self.tmp, "seen.json"))
+
+    def owned_writes(self, rig):
+        return [w for w in self.posts if w.get("ProwlarrApiKey") == rig.rig_key]
+
+    def record_posts(self):
+        self.posts = []
+        orig = m.Jellyfin.write_config
+
+        def spy(jf, cfg):
+            self.posts.append(copy.deepcopy(cfg))
+            return orig(jf, cfg)
+        return unittest.mock.patch.object(m.Jellyfin, "write_config", spy)
+
+    def test_committed_override_with_lost_response_is_restored(self):
+        orig, calls = m.Jellyfin.write_config, []
+
+        def commit_then_disconnect(jf, cfg):
+            calls.append(1)
+            orig(jf, cfg)
+            if len(calls) == 1:
+                raise m.RigError("POST /Plugins/x/Configuration: ConnectionResetError")
+        with unittest.mock.patch.object(m.Jellyfin, "write_config", commit_then_disconnect):
+            rc, rep, rig = self.run_rig("ok")
+        self.assertEqual(rc, 1, rep)
+        self.assertIn("ConnectionResetError", rep["error"])
+        self.assertFalse(self.callback_ran(), "callback must not run after an unproven override")
+        self.assertEqual(rep["cleanup"]["restore_inactive_config"], "restored")
+        self.assertEqual(self.kube.jf_idle.cfg, self.orig_idle, "committed override stranded on the inactive consumer")
+        self.assert_clean(rig)
+
+    def test_committed_override_unrestorable_retains_journal_and_owned_prowlarr(self):
+        orig, calls = m.Jellyfin.write_config, []
+
+        def commit_then_disconnect(jf, cfg):
+            calls.append(1)
+            orig(jf, cfg)
+            if len(calls) == 1:
+                self.kube.jf_idle.fail_writes = 100  # every restore attempt is refused, unapplied
+                raise m.RigError("POST /Plugins/x/Configuration: ConnectionResetError")
+        with unittest.mock.patch.object(m.Jellyfin, "write_config", commit_then_disconnect):
+            rc, rep, rig = self.run_rig("ok", restore_deadline=0.5)
+        self.assertEqual(rc, m.EXIT_CLEANUP, rep)
+        self.assertEqual(rep["result"], "cleanup-failed")
+        self.assertTrue(rep["cleanup"]["restore_inactive_config"].startswith("FAILED"))
+        self.assertFalse(self.callback_ran())
+        self.assertEqual(self.kube.jf_idle.cfg["ProwlarrBaseUrl"], rig.owned_url)
+        self.assertIn(("secret", m.JOURNAL), self.kube.objs, "journal must be retained for --recover")
+        self.assertIn(("job", rig.run_id), self.kube.objs, "owned Prowlarr deleted under a still-bound consumer")
+        self.assertTrue(rep["cleanup"]["owned_resources"].startswith("RETAINED"))
+        # --recover then restores and removes everything once the consumer accepts writes.
+        self.kube.jf_idle.fail_writes = 0
+        self.assertEqual(m.recover(SITE, self.kube), 0)
+        self.assertEqual(self.kube.jf_idle.cfg, self.orig_idle)
+        self.assertEqual(self.kube.objs, {})
+
+    def test_unapplied_override_post_fails_without_restore_write(self):
+        self.kube.jf_idle.fail_writes = 1
+        with self.record_posts():
+            rc, rep, rig = self.run_rig("ok")
+        self.assertEqual(rc, 1, rep)
+        self.assertIn("HTTP 500", rep["error"])
+        self.assertFalse(self.callback_ran())
+        self.assertEqual(rep["cleanup"]["restore_inactive_config"], "already-original")
+        self.assertEqual(len(self.posts), 1, "no restore write is needed for an unapplied POST")
+        self.assertEqual(self.kube.jf_idle.cfg, self.orig_idle)
+        self.assert_clean(rig)
+
+    def _during_preparation(self, fn):
+        orig = m.Rig.copy_upstreams
+
+        def wrapped(rig, shared, owned):
+            out = orig(rig, shared, owned)
+            fn()
+            return out
+        return unittest.mock.patch.object(m.Rig, "copy_upstreams", wrapped)
+
+    def test_preparation_time_unrelated_edit_is_preserved(self):
+        def edit():
+            self.kube.jf_idle.cfg["Unrelated"] = "operator-edited-during-preparation"
+        with self._during_preparation(edit):
+            rc, rep, rig = self.run_rig("ok")
+        self.assertEqual(rc, 0, rep)
+        self.assertEqual(self.kube.jf_idle.cfg, dict(self.orig_idle, Unrelated="operator-edited-during-preparation"))
+        self.assert_clean(rig)
+
+    def test_preparation_time_owned_field_edit_refuses_override(self):
+        def edit():
+            self.kube.jf_idle.cfg["ProwlarrApiKey"] = "operator-rotated-key"
+        with self._during_preparation(edit):
+            rc, rep, rig = self.run_rig("ok")
+        self.assertEqual(rc, 1, rep)
+        self.assertIn("before override", rep["error"])
+        self.assertEqual(self.kube.jf_idle.writes, 0)
+        self.assertFalse(self.callback_ran())
+        self.assertEqual(self.kube.jf_idle.cfg["ProwlarrApiKey"], "operator-rotated-key")
+        self.assert_clean(rig)
+
+    def test_valid_host_swap_during_preparation_refused_before_any_write(self):
+        with self._during_preparation(self.kube.swap_hosts):
+            rc, rep, rig = self.run_rig("ok")
+        self.assertNotEqual(rc, 0, rep)
+        self.assertIn("before override: roles changed (active=green, inactive=blue)", rep["error"])
+        self.assertEqual(self.kube.jf_idle.writes + self.kube.jf_active.writes, 0, "plugin written after a role swap")
+        self.assertFalse(self.callback_ran(), "callback ran after a role swap")
+        self.assertNotIn("restore_inactive_config", rep["cleanup"])
+        self.assertEqual([k for k in self.kube.objs if k[0] != "secret" or k[1] != m.JOURNAL], [])
+
+    def test_inactive_rollout_then_fast_callback_exit_is_not_a_pass(self):
+        rc, rep, rig = self.run_rig("replace-pod-exit", watchdog_interval=30)
+        self.assertEqual(rc, 1, rep)
+        self.assertEqual(rep["callback_exit"], 0)
+        self.assertIn("after callback: inactive pod was replaced", rep["error"])
+        self.assertEqual(rep["result"], "fail")
+        self.assertEqual(self.kube.jf_idle.cfg, self.orig_idle)
+        self.assert_clean(rig)
+
+    def test_inactive_plugin_without_ttl_field_refused_before_mutation(self):
+        del self.kube.jf_idle.cfg["ProwlarrIndexerDiscoveryTtlMinutes"]
+        rc, rep, rig = self.run_rig("ok")
+        self.assertEqual(rc, 1, rep)
+        self.assertIn("lacks owned fields", rep["error"])
+        self.assertEqual(self.kube.jf_idle.writes, 0)
+        self.assertFalse(self.callback_ran())
+
+    # ---- callback-time discovery (real smoke callback, plugin directory model) --
+    def run_smoke(self, minute, **env):
+        self.kube.jf_idle.minute_seconds = minute
+        site = dict(SITE, fault_host="127.0.0.1")
+        keys = {"P13_SMOKE_MINUTE_SECONDS": str(minute), "P13_SMOKE_SLACK_SECONDS": "1", **env}
+        with unittest.mock.patch.dict(os.environ, keys):
+            return self.run_rig("smoke", site=site, command=[sys.executable, SMOKE], timeout=60)
+
+    def test_discovery_populated_before_probe_registration_still_reaches_probe(self):
+        rc, rep, rig = self.run_smoke(1.0)
+        self.assertEqual(rc, 0, rep)
+        log = self.kube.jf_idle.fetch_log
+        self.assertGreaterEqual(len(log), 2, log)
+        self.assertFalse(any(n.startswith("p13-rig-smoke-") for n in log[0]), "first fetch must precede registration")
+        self.assertTrue(any(n.startswith("p13-rig-smoke-") for n in log[-1]), "probe never discovered")
+        self.assertEqual(rep["override"]["discovery_ttl_minutes"], 1)
+        self.assertEqual(self.kube.jf_idle.cfg, self.orig_idle, "owned TTL not restored")
+        self.assert_clean(rig)
+
+    def test_production_discovery_ttl_would_hide_probe(self):
+        # Negative control: without the owned short TTL the pre-populated directory
+        # hides the probe for the whole bounded warmup, so the callback fails.
+        real = m.Rig.owned_values
+        with unittest.mock.patch.object(m.Rig, "owned_values",
+                                        lambda rig: {**real(rig), "ProwlarrIndexerDiscoveryTtlMinutes": 15}):
+            rc, rep, rig = self.run_smoke(0.5, P13_SMOKE_MAX_TTL="15")
+        self.assertEqual(rc, 1, rep)
+        self.assertEqual(rep["callback_exit"], 1)
+        self.assertEqual(len(self.kube.jf_idle.fetch_log), 1, "directory must not have refreshed")
+        self.assertEqual(self.kube.jf_idle.cfg, self.orig_idle)
+        self.assert_clean(rig)
 
     # ---- preflight refusals (no mutation) ---------------------------------
     def assert_untouched(self):

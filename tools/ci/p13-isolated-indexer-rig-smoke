@@ -9,6 +9,21 @@ reachable by that Prowlarr, and an inactive-plugin source refresh performs fresh
 directory discovery through the owned Prowlarr (the registered fault indexer is
 contacted). The probe indexer is removed in finally and verified absent.
 
+Discovery is exercised the HARD way: the inactive plugin's indexer directory is
+populated through the owned Prowlarr BEFORE the probe is registered (what any
+background search on the inactive pod can do at any time), so the probe is only
+reached once the launcher-owned discovery TTL lets the directory refresh. The
+smoke refreshes repeatedly (like the P13 harness's bounded warmup) within
+TTL + slack and records how long discovery took.
+
+Only plugin-originated searches count: requests carrying a query term (q/imdbid).
+Prowlarr's own caps/connection-test/RSS requests carry none.
+
+  P13_SMOKE_MINUTE_SECONDS   seconds per TTL minute (default 60; offline tests scale it)
+  P13_SMOKE_SLACK_SECONDS    refresh slack beyond one TTL (default 30)
+  P13_SMOKE_MAX_TTL          highest acceptable inactive TTL (default 2; offline
+                             negative control only, proving a long TTL misses)
+
   --fail   exit 1 after all checks (exercises the launcher's failing-run cleanup)
 """
 import http.server as httpserver
@@ -41,6 +56,9 @@ RSS = (b'<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:torznab=
        b'</item></channel></rss>')
 
 
+WARMUP_MINUTES = 2
+
+
 class Listener(httpserver.ThreadingHTTPServer):
     daemon_threads = True
 
@@ -48,6 +66,7 @@ class Listener(httpserver.ThreadingHTTPServer):
         super().__init__((host, 0), Handler)
         self.prefix = "/" + uuid.uuid4().hex
         self.hits = []
+        self.searches = []
 
 
 class Handler(httpserver.BaseHTTPRequestHandler):
@@ -59,8 +78,11 @@ class Handler(httpserver.BaseHTTPRequestHandler):
         if not u.path.startswith(self.server.prefix + "/"):
             self.send_error(404)
             return
-        t = urllib.parse.parse_qs(u.query).get("t", [""])[0]
+        qs = urllib.parse.parse_qs(u.query)
+        t = qs.get("t", [""])[0]
         self.server.hits.append(t)
+        if any(qs.get(k, [""])[0].strip() for k in ("q", "imdbid")):
+            self.server.searches.append(t)
         body = CAPS if t == "caps" else RSS
         self.send_response(200)
         self.send_header("Content-Type", "application/xml")
@@ -83,6 +105,11 @@ def main():
             "inactive plugin is not bound to the owned Prowlarr")
     require(rc["ProwlarrBaseUrl"].rstrip("/") != pc["ProwlarrBaseUrl"].rstrip("/")
             and rc["ProwlarrApiKey"] != pc["ProwlarrApiKey"], "rig shares production Prowlarr URL/key")
+    ttl = rc["ProwlarrIndexerDiscoveryTtlMinutes"]
+    max_ttl = int(os.environ.get("P13_SMOKE_MAX_TTL", "2"))
+    require(isinstance(ttl, int) and 1 <= ttl <= max_ttl, f"inactive discovery TTL {ttl} is not the rig-owned short TTL")
+    minute = float(os.environ.get("P13_SMOKE_MINUTE_SECONDS", "60"))
+    slack = float(os.environ.get("P13_SMOKE_SLACK_SECONDS", "30"))
     p = Prowlarr(cfg["prowlarr_url"], cfg["prowlarr_token"])
     enabled = [r for r in p.call("/api/v1/indexer") if r.get("enable")]
     require(enabled, "owned Prowlarr has no enabled upstreams")
@@ -97,6 +124,14 @@ def main():
             break
     require(upstream_hits > 0, "owned Prowlarr real upstream search returned nothing")
     print(f"smoke: owned Prowlarr real upstreams={len(enabled)} search results={upstream_hits}", flush=True)
+
+    movie = _real_movie(cfg)
+    refresh = (cfg["jellyfin_url"].rstrip("/") + "/Plugins/PhantomLibrary/Items/" + movie + "/Sources?refresh=true")
+    # Populate the inactive plugin's directory cache BEFORE the probe exists.
+    resp = http(refresh, headers={"X-Emby-Token": cfg["jellyfin_token"]}, timeout=120)
+    require(isinstance(resp, dict), "inactive plugin source refresh failed")
+    populated = time.monotonic()
+    print(f"smoke: inactive discovery populated before probe registration ({movie})", flush=True)
 
     srv = Listener(cfg["fault_bind_host"])
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -118,15 +153,24 @@ def main():
             raise RigError(f"probe indexer registration refused ({e}); listener saw {srv.hits}") from None
         require("caps" in srv.hits or _wait(lambda: srv.hits, 20), "owned Prowlarr never reached the fault listener")
         print(f"smoke: fault listener reached by owned Prowlarr ({len(srv.hits)} requests)", flush=True)
-        before = len([h for h in srv.hits if h != "caps"])
-        movie = _real_movie(cfg)
-        resp = http(cfg["jellyfin_url"].rstrip("/") + "/Plugins/PhantomLibrary/Items/" + movie + "/Sources?refresh=true",
-                    headers={"X-Emby-Token": cfg["jellyfin_token"]}, timeout=120)
-        require(isinstance(resp, dict), "inactive plugin source refresh failed")
-        require(_wait(lambda: len([h for h in srv.hits if h != "caps"]) > before, 30),
-                "inactive plugin refresh did not discover/search the owned Prowlarr's new indexer")
-        print(f"smoke: inactive plugin fresh discovery via owned Prowlarr confirmed ({movie}, "
-              f"{len(resp.get('Candidates') or [])} candidates)", flush=True)
+        registered = time.monotonic()
+        # FIXED bounded warmup (like the P13 harness's 90 s), independent of the TTL
+        # observed: the rig contract is TTL <= 2 minutes, so an entry fetched just
+        # before registration must expire inside it. Never clears health.
+        deadline = populated + WARMUP_MINUTES * minute + slack
+        refreshes = 0
+        while not srv.searches:
+            require(time.monotonic() < deadline,
+                    f"inactive plugin refresh did not discover/search the owned Prowlarr's new indexer "
+                    f"within the {WARMUP_MINUTES}-minute bounded warmup (inactive TTL {ttl} min, {refreshes} refreshes)")
+            started = time.monotonic()
+            resp = http(refresh, headers={"X-Emby-Token": cfg["jellyfin_token"]}, timeout=120)
+            require(isinstance(resp, dict), "inactive plugin source refresh failed")
+            refreshes += 1
+            if not _wait(lambda: srv.searches, min(2.0, minute / 30)):
+                time.sleep(max(0.0, min(minute / 60, 1.0) - (time.monotonic() - started)))
+        print(f"smoke: inactive plugin fresh discovery via owned Prowlarr confirmed ({movie}, {refreshes} refreshes, "
+              f"{time.monotonic() - registered:.1f}s after registration, {len(srv.searches)} plugin searches)", flush=True)
     finally:
         for r in p.call("/api/v1/indexer"):
             if r.get("name") == name:
