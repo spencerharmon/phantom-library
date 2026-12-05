@@ -16,7 +16,8 @@ every such item and proves each one is still usable, every run:
     item exists; POST PlaybackInfo must return the materialised FILE source (a source that
     RequiresOpening means the gostream file is gone and play would re-materialise:
     state=file_missing); then 1 MiB reads at the START and the MIDDLE of that source must
-    complete (state=stream_failed otherwise — catches swarms that die after the first bytes).
+    complete (state=stream_failed otherwise). The MIDDLE read is opt-in (QA_MIDDLE_READ=1): it
+    plants a gostream resume anchor that breaks the user's next play from the start.
 
 Read-only on both databases; the only writes are Jellyfin API calls when QA_HEAL=1.
 Results: JSON report on stdout (every failing item named), Prometheus metrics pushed to
@@ -24,7 +25,8 @@ PHANTOM_PUSHGATEWAY_URL (phantom_important_qa_*), exit 1 only if the job could n
 
 Env: JELLYFIN_TARGETS ("name=http://host:8096,..."; first target is used for healing),
 JELLYFIN_TOKEN (admin API key), JELLYFIN_DB_DSN / PHANTOM_DB_DSN (libpq DSNs, read-only use),
-QA_HEAL (0|1), QA_STREAM_TIMEOUT_S (60), QA_READ_BYTES (1048576), PHANTOM_PUSHGATEWAY_URL,
+QA_HEAL (0|1), QA_MIDDLE_READ (0|1, default 0 — see check_materialised), QA_STREAM_TIMEOUT_S (60),
+QA_READ_BYTES (1048576), PHANTOM_PUSHGATEWAY_URL,
 QA_PUSH_JOB (phantom-important-qa). `--selftest` checks key resolution/id derivation offline.
 """
 import hashlib
@@ -232,7 +234,14 @@ def check_materialised(jf, pdb, user, timeout, nbytes):
             continue
         size = src.get("Size") or 0
         reads = {}
-        for label, start in (("start", 0), ("middle", max(0, size // 2))):
+        # QA_MIDDLE_READ=1 also reads the middle of the file. Default OFF: gostream persists the
+        # furthest read offset per file as its resume anchor (monotonic playback_states.last_seek_off),
+        # so a probe read at 50% made the user's next play pre-fetch from the middle while the player
+        # read from 0 (Yojimbo EIO, 2026-12-05). Re-enable once gostream ignores probe reads.
+        positions = [("start", 0)]
+        if os.environ.get("QA_MIDDLE_READ", "0") == "1":
+            positions.append(("middle", max(0, size // 2)))
+        for label, start in positions:
             jf.last_error = None
             rst, got, secs = jf.read_range(iid, src.get("Id", ""), start, nbytes, timeout)
             reads[label] = {"http": rst, "bytes": got, "seconds": round(secs, 2)}
