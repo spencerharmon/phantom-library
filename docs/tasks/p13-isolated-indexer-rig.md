@@ -95,6 +95,7 @@ cleanup steps.
 - Jellyfin plugin config POST has no compare-and-swap: a concurrent edit landing
   in the single GET→POST round trip of override/restore cannot be excluded; the
   post-write read detects owned-field and unrelated-field divergence and fails.
+- Prowlarr runs its live connection test even with `forceSave`; definitions whose test fails from the owned instance (e.g. Cloudflare-solver timeouts) are reported in `failed_connection_test`, never faked present. At least one real upstream must be accepted.
 - The live smoke issues one real `refresh=true` source search on the inactive
   colour (as any dev-host user would), which writes candidate rows through the
   normal plugin path.

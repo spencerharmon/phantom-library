@@ -419,6 +419,7 @@ class Rig:
         self.ns, self.rel = site["namespace"], site["release"]
         self.timeout, self.delivery_wait = timeout, delivery_wait
         self.watchdog_interval, self.ready_timeout = watchdog_interval, ready_timeout
+        self.upstream_timeout = int(os.environ.get("P13_RIG_UPSTREAM_TIMEOUT", "300"))
         self.run_id = "p13rig-" + secrets.token_hex(5)
         self.rig_key = secrets.token_hex(16)
         self.svc = self.run_id
@@ -598,11 +599,11 @@ class Rig:
                 continue
             body = {k: v for k, v in px.items() if k != "id"}
             body["tags"] = tag_ids(px.get("tags"))
-            rig.call("/api/v1/indexerproxy?forceSave=true", "POST", body)
+            rig.call("/api/v1/indexerproxy?forceSave=true", "POST", body, timeout=self.upstream_timeout)
             proxies.append(px.get("name"))
         profiles = rig.call("/api/v1/appprofile") or []
         require(profiles, "owned Prowlarr has no app profile")
-        copied = []
+        bodies = []
         for ix in shared.call("/api/v1/indexer") or []:
             if not ix.get("enable"):
                 continue
@@ -611,11 +612,35 @@ class Rig:
                 continue
             body = {k: v for k, v in ix.items() if k not in ("id", "added")}
             body.update(tags=tag_ids(ix.get("tags")), appProfileId=profiles[0]["id"], enable=True)
-            rig.call("/api/v1/indexer?forceSave=true", "POST", body, timeout=120)
-            copied.append(ix["name"])
+            bodies.append(body)
+        # forceSave still runs Prowlarr's connection test (through a Cloudflare
+        # solver proxy for tagged definitions: minutes). Post concurrently with a
+        # generous bound; a lost/timed-out response is reconciled by the exact
+        # inventory check below, never assumed.
+        rejected, errors = [], []
+
+        def post(body):
+            try:
+                rig.call("/api/v1/indexer?forceSave=true", "POST", body, timeout=self.upstream_timeout)
+            except HttpStatus as e:
+                # Prowlarr refuses a definition whose live connection test fails
+                # from this instance (e.g. upstream/solver unavailable). Record it;
+                # never fake it present.
+                rejected.append(body["name"]) if e.code == 400 else errors.append(f"{body['name']}: {e}")
+            except RigError as e:
+                errors.append(f"{body['name']}: {e}")
+        threads = [threading.Thread(target=post, args=(b,), daemon=True) for b in bodies]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(self.upstream_timeout + 30)
         live = sorted(r["name"] for r in rig.call("/api/v1/indexer") or [] if r.get("enable"))
-        require(copied and live == sorted(copied), "owned Prowlarr does not hold the copied enabled upstreams")
-        return {"indexers": live, "proxies": proxies, "skipped_credentialed": sorted(skipped)}
+        expected = sorted(b["name"] for b in bodies if b["name"] not in rejected)
+        require(not errors, f"upstream copy failed: {errors}")
+        require(expected and live == expected,
+                f"owned Prowlarr does not hold exactly the accepted enabled upstreams (want {expected}, have {live})")
+        return {"indexers": live, "proxies": proxies, "skipped_credentialed": sorted(skipped),
+                "failed_connection_test": sorted(rejected)}
 
     def fault_host(self, binding):
         fh = self.site.get("fault_host")

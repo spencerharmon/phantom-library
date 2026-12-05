@@ -109,6 +109,7 @@ class FakeProwlarr:
         self.proxies = [copy.deepcopy(p) for p in proxies]
         self.tags = [copy.deepcopy(t) for t in tags]
         self.next = 100
+        self.reject_name = "Unreachable"
 
     def handle(self, method, path, headers, body):
         if headers.get("X-Api-Key") != self.key_fn():
@@ -125,6 +126,8 @@ class FakeProwlarr:
             return 200, {"apiKey": self.key_fn(), "port": 9696}
         if p in coll:
             if method == "POST":
+                if body.get("name") == self.reject_name:
+                    return 400, [{"errorMessage": "Unable to connect to indexer"}]
                 self.next += 1
                 row = {**body, "id": self.next}
                 coll[p].append(row)
@@ -149,6 +152,7 @@ SHARED_INDEXERS = [
     {"id": 3, "name": "PrivateTracker", "enable": True, "tags": [], "appProfileId": 1,
      "fields": [field("username", "u"), field("password", "********", "password")]},
     {"id": 4, "name": "Disabled", "enable": False, "tags": [], "appProfileId": 1, "fields": []},
+    {"id": 5, "name": "Unreachable", "enable": True, "tags": [1], "appProfileId": 1, "fields": [field("definitionFile", "u")]},
 ]
 SHARED_PROXIES = [{"id": 1, "name": "Solver", "tags": [1], "fields": [field("host", "http://solver:8191/")]}]
 
@@ -399,7 +403,8 @@ class RigTests(unittest.TestCase):
         finally:
             signal.signal(signal.SIGTERM, old)
         self.assertEqual(stat.S_IMODE(os.stat(receipt).st_mode), 0o600)
-        text = open(receipt).read()
+        with open(receipt) as fh:
+            text = fh.read()
         for secret in (ADMIN, SHARED_KEY, rig.rig_key):
             self.assertNotIn(secret, text, "receipt leaked a credential")
         return rc, json.loads(text), rig
@@ -417,7 +422,8 @@ class RigTests(unittest.TestCase):
         rc, rep, rig = self.run_rig("ok")
         self.assertEqual(rc, 0, rep)
         self.assertEqual(rep["result"], "pass")
-        seen = json.load(open(os.path.join(self.tmp, "seen.json")))
+        with open(os.path.join(self.tmp, "seen.json")) as fh:
+            seen = json.load(fh)
         self.assertEqual(seen["mode"], "0o600")
         cfg = seen["cfg"]
         self.assertEqual(cfg["prowlarr_internal_url"], f"http://{rig.run_id}.{NS}.svc:9696")
@@ -430,6 +436,7 @@ class RigTests(unittest.TestCase):
         self.assertEqual(self.kube.jf_idle.cfg, self.orig_idle, "inactive config not restored exactly")
         self.assertEqual(rep["upstreams"]["indexers"], ["LocalTorznab", "PublicOne"])
         self.assertEqual(rep["upstreams"]["skipped_credentialed"], ["PrivateTracker"])
+        self.assertEqual(rep["upstreams"]["failed_connection_test"], ["Unreachable"])
         self.assertTrue(rep["invariants"]["unchanged"])
         self.assertTrue(rep["identity"]["shared_server_id"])  # shared persisted ServerId accepted
         self.assertTrue(rep["isolation"]["inactive_original_url_aliases_shared"])  # alias URL detected
