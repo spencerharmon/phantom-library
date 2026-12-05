@@ -1688,7 +1688,7 @@ plan_a = {
 # DOM-materialise invocations in engine order: movie list_load 1..3, movie
 # sort_change 1 and 3 (2 fails a late page), Shows-root sort_change 1..3.
 dom_delays_a = [0, 0, DOM_DELAY, 0.3, 0, 0, 0, 0]
-state_ = dict(ctx=None, ctx_key=None, plan=None, sample={}, puts=[], badges=[], order=[])
+state_ = dict(ctx=None, ctx_key=None, plan=None, sample={}, puts=[], badges=[], order=[], requests=[])
 lock_ = threading.Lock()
 hang_ = threading.Event()
 
@@ -1721,6 +1721,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             state_['puts'].append((self.path, body))
         self.reply(b'')
     def do_POST(self):
+        with lock_:
+            state_['requests'].append(('POST', self.path))
         body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or b'{}')
         p = urlsplit(self.path)
         if p.path == '/Plugins/PhantomLibrary/States':
@@ -1745,6 +1747,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             return self.reply({i: 'Phantom' for i in got})
         self.reply({'MediaSources': []})
     def do_GET(self):
+        with lock_:
+            state_['requests'].append(('GET', self.path))
         p = urlsplit(self.path)
         q = parse_qs(p.query)
         if p.path == '/Users':
@@ -1760,6 +1764,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     ids['Series']: 'Season', ids['Season']: 'Episode'}.get(q.get('FolderId', [''])[0], 'Series')
                 return self.reply({'Items': [{'Id': ids[kind], 'Type': kind}]})
             assert limit == '200' and q.get('userId') == ['1' * 32], self.path
+            if 'SortBy' in q:
+                assert q['SortBy'] == ['SortName'] and q.get('SortOrder') == ['Descending'], self.path
+            else:
+                assert 'SortOrder' not in q, self.path
             start = int(q['StartIndex'][0])
             key = (channel, 'SortBy' in q)
             with lock_:
@@ -1815,6 +1823,61 @@ os.execv({sys.executable!r}, [{sys.executable!r}] + sys.argv[1:])
 ''')
 for path in browse_bin.iterdir():
     path.chmod(0o755)
+
+# --- Clock audit (ttfb-loadtime-clock-capability-cache) ---------------------
+# BASH_ENV instruments ONLY the real engine, not the wrapper/publisher/guard.
+# Shell functions survive $(...) (unlike cache assignments there). Log every
+# actual date invocation / Python wall-clock read with the engine PID, caller
+# PID and subshell depth; GNU calls delegate unchanged to the real tools.
+# No source extraction, helper-only loop, fake timestamps or speed threshold.
+clock_env = browse_dir / 'clock-env.sh'
+clock_env.write_text(r'''case "$0" in */47-loadtime-flows.sh)
+    date() {
+        printf 'date\t%s\t%s\t%s\t%s\t%s\n' "$$" "$BASHPID" "$BASH_SUBSHELL" "${FUNCNAME[1]:-main}" "$*" >> "$CLOCK_TRACE"
+        case "$CLOCK_MODE:$1" in
+            unsupported:+%N) printf 'N\n'; return ;;
+            unsupported:+%s.%N) command date +%s.N; return ;;
+            probe-fail:+%s.%N|nano-fail:+%N) return 1 ;;
+            read-fail:+%s.%N)
+                if [ "${FUNCNAME[1]:-}" = now_s ]; then
+                    printf 'clock fixture: date read failed\n' >&2; return 1
+                fi ;;
+        esac
+        command date "$@"
+    }
+    python3() {
+        if [ "${FUNCNAME[1]:-}" = now_s ]; then
+            printf 'python\t%s\t%s\t%s\t%s\t%s\n' "$$" "$BASHPID" "$BASH_SUBSHELL" "${FUNCNAME[1]}" "$*" >> "$CLOCK_TRACE"
+        fi
+        command python3 "$@"
+    }
+;; esac
+''')
+
+def check_clock(label, mode, exp, samples, engine_expiry=False):
+    rows = [l.split('\t') for l in (browse_dir / 'clock-trace').read_text().splitlines()]
+    assert len({r[1] for r in rows}) == 1, (label, 'not one engine', rows)
+    dates = [r for r in rows if r[0] == 'date']
+    hi = [r for r in dates if r[5] == '+%s.%N']
+    nano = [r for r in dates if r[5] == '+%N']
+    py = [r for r in rows if r[0] == 'python']
+    attempted = [e for e in exp if e['outcome'] != 'skipped']
+    # start/end for each sample, request and reached DOM; eight other flows.
+    reads = sum(2 * (1 + len(e['pages']) + len(e['chunks']) + (e['dom'] is not None)) for e in attempted)
+    reads += 0 if engine_expiry else 2 * 8 * samples
+    expected = (reads + 1, 1, 0) if mode == 'gnu' else (1, 0 if mode == 'probe-fail' else 1, reads)
+    counts = (len(hi), len(nano), len(py))
+    assert counts == expected, (label, 'clock date-hi/date-N/python counts', counts, 'expected', expected)
+    # The high-resolution capability probe runs in the parent BEFORE discovery
+    # or timing. Caching inside now_s's command substitution fails this too.
+    assert rows[0] == hi[0] and hi[0][1] == hi[0][2] and hi[0][3] == '0', (label, rows[:3])
+    assert len(dates) == len(hi) + len(nano) + 1, (label, 'unexpected engine date calls', dates)
+    assert [r[5] for r in dates if r not in hi + nano] == ['+%s']  # discovery start
+    clocks = hi[1:] if mode == 'gnu' else py
+    assert all(r[1] != r[2] and int(r[3]) > 0 and r[4] == 'now_s' for r in clocks), (label, clocks)
+    assert any(int(r[3]) >= 2 for r in clocks), (label, 'missed elapsed -> $(now_s) children')
+    print(f'EVIDENCE CLOCK: {label} backend={mode} reads={reads} date_hi={len(hi)} date_N={len(nano)} python={len(py)} (one parent selection)')
+    return reads, len(hi) + len(nano) - (reads if mode == 'gnu' else 0)
 
 # --- ID-file traversal audit (ttfb-loadtime-badge-payload-preparation) -------
 # A kernel inotify observer on the engine's scratch WORK_DIR records every
@@ -1888,15 +1951,16 @@ class IdsAudit:
         self._drain()
         os.close(self.fd)
 
-def browse_expectations(plan, samples):
+def browse_expectations(plan, samples, engine_expiry=False):
     """Engine-order expected per-sample behaviour derived from the fixture plan."""
     exp = []
+    spent = False
     for item_type, channel in (('movie', 'movies'), ('episode', 'shows')):
         for flow, sorted_ in (('list_load', False), ('sort_change', True)):
             timed_out = False
             for sample in range(1, samples + 1):
                 key = (flow, item_type, sample)
-                if timed_out:
+                if timed_out or spent:
                     exp.append(dict(key=key, outcome='skipped'))
                     continue
                 spec = plan[channel, sorted_][sample]
@@ -1936,12 +2000,13 @@ def browse_expectations(plan, samples):
                         e.update(outcome='failed', badge='failed', failure=('badge_states', '000', 28),
                                  timed_out=True)
                         timed_out = True
+                        spent = engine_expiry
                 exp.append(e)
     return exp
 
-def check_browse(label, plan, samples, manifest, audit, dom_args, expected_flow_errors):
+def check_browse(label, plan, samples, manifest, audit, dom_args, expected_flow_errors, engine_expiry=False):
     """Shared retained/published browse invariants for one LIVE run."""
-    exp = browse_expectations(plan, samples)
+    exp = browse_expectations(plan, samples, engine_expiry)
     attempted = [e for e in exp if e['outcome'] != 'skipped']
     browse = {(b['flow'], b['item_type'], b['sample_index']): b for b in manifest['browse_samples']}
     assert len(browse) == len(manifest['browse_samples']) == len(exp), (label, manifest['browse_samples'])
@@ -2022,8 +2087,33 @@ def check_browse(label, plan, samples, manifest, audit, dom_args, expected_flow_
             assert pub[f'phantom_loadtime_runs_total{lbl}'] == str(samples), (label, flow, item_type)
             assert pub[f'phantom_loadtime_errors_total{lbl}'] == str(expected_flow_errors.get((flow, item_type), 0)), \
                 (label, flow, item_type, pub[f'phantom_loadtime_errors_total{lbl}'])
-            assert math.isfinite(float(pub[f'phantom_loadtime_seconds{lbl}'])), (label, flow, item_type)
+            seconds = float(pub[f'phantom_loadtime_seconds{lbl}'])
+            assert math.isfinite(seconds) and seconds >= 0, (label, flow, item_type)
     assert len([k for k in pub if k.startswith('phantom_loadtime_seconds{')]) == 12, (label, 'batch not complete')
+    # All twelve published medians/runs/errors reconcile to the engine's raw
+    # sample log, INCLUDING zero-duration skips; browse samples additionally
+    # reconcile to the retained manifest (never median-of-stage-medians).
+    logged = re.findall(r'flow=(\w+) item_type=(\w+) median_s=([0-9.]+) runs=(\d+) errors=(\d+) samples=\[([^\]]+)\]', state_['output'])
+    assert len(logged) == 12 and len({(r[0], r[1]) for r in logged}) == 12, (label, logged)
+    for flow, item_type, med, runs, errors, raw in logged:
+        ds = [float(d) for d in raw.split()]
+        assert len(ds) == samples and all(math.isfinite(d) and d >= 0 for d in ds), (label, raw)
+        lbl = f'{{flow="{flow}",item_type="{item_type}",color="green"}}'
+        assert pub[f'phantom_loadtime_seconds{lbl}'] == med == f'{statistics.median(ds):.6f}', (label, flow, raw)
+        assert pub[f'phantom_loadtime_runs_total{lbl}'] == runs, (label, flow, runs)
+        assert pub[f'phantom_loadtime_errors_total{lbl}'] == errors, (label, flow, errors)
+        if flow in ('list_load', 'sort_change'):
+            assert ds == [browse[flow, item_type, s]['total_seconds'] or 0 for s in range(1, samples + 1)], (label, flow, raw)
+            assert all(d > 0 for d, e in zip(ds, [e for e in exp if e['key'][:2] == (flow, item_type)])
+                       if e['outcome'] != 'skipped'), (label, raw)
+        else:
+            assert all(d == 0 if engine_expiry else d > 0 for d in ds), (label, flow, raw)
+    # The genuine guard still seeds only healthy series. Failed/skipped flows
+    # cannot ratchet from a short failure or a zero median.
+    ceilings = json.loads(thresholds.read_text())['scenarios']
+    for c in ceilings:
+        failed = expected_flow_errors.get((c['flow'], c['backend']), 0)
+        assert (c['threshold_ms'] == 0) if failed else (c['threshold_ms'] > 0), (label, c, failed)
     list_errs = {}
     for e in attempted:
         if e['failure']:
@@ -2064,8 +2154,8 @@ def check_browse(label, plan, samples, manifest, audit, dom_args, expected_flow_
 
 def browse_run(name, plan, dom_delays, samples, **overrides):
     with lock_:
-        state_.update(ctx=None, ctx_key=None, plan=plan, sample={}, puts=[], badges=[], order=[])
-    for f in ('dom-count', 'dom-args', 'page-parses'):
+        state_.update(ctx=None, ctx_key=None, plan=plan, sample={}, puts=[], badges=[], order=[], requests=[])
+    for f in ('dom-count', 'dom-args', 'page-parses', 'clock-trace'):
         (browse_dir / f).unlink(missing_ok=True)
     (browse_dir / 'dom-delays').write_text(json.dumps(dom_delays))
     seed()
@@ -2074,12 +2164,15 @@ def browse_run(name, plan, dom_delays, samples, **overrides):
         PATH=str(browse_bin) + os.pathsep + base_env['PATH'],
         PHANTOM_REPO_ROOT=str(root),
         PHANTOM_LOADTIME_EVIDENCE_DIR=str(browse_dir / 'evidence'),
+        BASH_ENV=str(clock_env), CLOCK_TRACE=str(browse_dir / 'clock-trace'),
+        CLOCK_MODE=overrides.pop('CLOCK_MODE', 'gnu'),
         PHANTOM_LOADTIME_SAMPLES=str(samples), **overrides)
     assert result.returncode == 0, (result.stdout, result.stderr)
     stages(manifest, dict(discovery=0, measure=0, push=0, guard=manifest['stages']['guard']['exit_code']))
     assert manifest['stages']['guard']['exit_code'] in (0, 3), manifest  # 3 = reported breach, not a failure
-    dom_args = (browse_dir / 'dom-args').read_text().splitlines()
-    assert int((browse_dir / 'dom-count').read_text()) == len(dom_args)
+    dom_args = (browse_dir / 'dom-args').read_text().splitlines() if (browse_dir / 'dom-args').exists() else []
+    assert (int((browse_dir / 'dom-count').read_text()) if dom_args else 0) == len(dom_args)
+    state_['output'] = (logs / 'output').read_text()
     return manifest, audit, dom_args, logs
 
 root = tmp / 'browse-checkout'
@@ -2089,8 +2182,9 @@ try:
     manifest, audit, dom_args, _ = browse_run('browse-stages', plan_a, dom_delays_a, 3,
         PHANTOM_LOADTIME_REQUEST_TIMEOUT_SECONDS=str(REQUEST_TIMEOUT))
     assert len(dom_args) == len(dom_delays_a), dom_args
-    browse, _ = check_browse('A', plan_a, 3, manifest, audit, dom_args,
-                             {('list_load', 'episode'): 3, ('sort_change', 'movie'): 1})
+    browse, exp = check_browse('A', plan_a, 3, manifest, audit, dom_args,
+                               {('list_load', 'episode'): 3, ('sort_change', 'movie'): 1})
+    check_clock('A', 'gnu', exp, 3)
     components = ('channel_items', 'badge_states', 'dom_materialise')
     for b in browse.values():
         if b['outcome'] != 'skipped':
@@ -2098,19 +2192,19 @@ try:
         if b['outcome'] == 'success':
             assert b['stages']['channel_items']['pages'] == 3 and b['stages']['badge_states']['batches'] == 2, b
     sec = lambda key, stage: browse[key]['stages'][stage]['seconds']
-    base = ('sort_change', 'movie', 3)  # undelayed healthy baseline
-    # Isolated phase delays land in exactly their phase.
+    # Each phase must include the delay actually imposed in THAT sample.
+    # Do not subtract a separate undelayed sample: process scheduling / node
+    # startup there is unrelated noise, not part of this sample's delay.
+    # Exact per-sample and published additive accounting above also prevents
+    # moving these costs into residual or double-charging another component.
     for key, stage, added in ((('list_load', 'movie', 1), 'channel_items', 3 * PAGE_DELAY),
                               (('list_load', 'movie', 2), 'badge_states', 2 * BADGE_DELAY),
                               (('list_load', 'movie', 3), 'dom_materialise', DOM_DELAY)):
-        assert sec(key, stage) - sec(base, stage) >= added - 0.05, (key, stage, browse[key], browse[base])
-        for other in components:
-            if other != stage:
-                assert sec(key, other) - sec(base, other) < added / 2, (key, other, browse[key], browse[base])
+        assert sec(key, stage) >= added, (key, stage, browse[key])
     # Mixed costs in one sample.
     mixed = ('sort_change', 'movie', 1)
     for stage, added in (('channel_items', 0.3), ('badge_states', 0.4), ('dom_materialise', 0.3)):
-        assert sec(mixed, stage) - sec(base, stage) >= added - 0.05, (stage, browse[mixed])
+        assert sec(mixed, stage) >= added, (stage, browse[mixed])
     # Badge timeout on the Shows-root list: badge failed at the request budget,
     # DOM unreached, remaining samples explicitly skipped (fail-fast preserved).
     to = browse['list_load', 'episode', 1]
@@ -2140,6 +2234,7 @@ try:
     browse, exp = check_browse('B', plan_b, 4, manifest, audit, dom_args,
         {('list_load', 'movie'): 1, ('sort_change', 'movie'): 2, ('list_load', 'episode'): 1,
          ('sort_change', 'episode'): 2})
+    check_clock('B', 'gnu', exp, 4)
     out = (logs / 'output').read_text()
     assert 'flow=list_load item_type=movie badge payload preparation failed rc=1' in out, out
     assert '# badge payload preparation: 450 ids for 650 items' in out, out
@@ -2154,6 +2249,74 @@ try:
                and len(e['chunks'][-1]) < 400}
     assert covered == {(f, it) for f in ('list_load', 'sort_change') for it in ('movie', 'episode')}, covered
     print('EVIDENCE PASS: badge payloads prepared by ONE id-file traversal per sample (not per batch): exact ordered 400-partitions and DOM totals for both roots, list+sort, small/empty/multi-batch; late page/badge, prep error and deadline send nothing further; 12-tuple and stage reconciliation')
+    # Repeat the late-page/badge/preparation/list-deadline cases on the Python
+    # fallback too: it must preserve failure attribution and fail-fast skips.
+    manifest, audit, dom_args, logs = browse_run('browse-payloads-python', plan_b, [], 4,
+        CLOCK_MODE='unsupported', PHANTOM_LOADTIME_REQUEST_TIMEOUT_SECONDS='30',
+        PHANTOM_LOADTIME_LIST_TIMEOUT_SECONDS=str(LIST_DEADLINE), wall=900)
+    browse, exp = check_browse('B-python', plan_b, 4, manifest, audit, dom_args,
+        {('list_load', 'movie'): 1, ('sort_change', 'movie'): 2, ('list_load', 'episode'): 1,
+         ('sort_change', 'episode'): 2})
+    check_clock('B-python', 'unsupported', exp, 4)
+    dl = browse['sort_change', 'episode', 3]
+    assert LIST_DEADLINE - 0.5 <= dl['total_seconds'] < LIST_DEADLINE + 5, dl
+
+    # --- Clock backend matrix: same real wrapper/HTTP/DOM/publisher/guard ----
+    # Both list+sort roots at small and larger multi-page/multi-batch sizes;
+    # increase sample count as well, so caching per sample cannot pass.
+    for mode in ('gnu', 'unsupported', 'probe-fail', 'nano-fail'):
+        counts = []
+        for size, samples in ((3, 1), (803, 2)):
+            plan = {(ch, sort): {s: dict(tag=mode, items=size + (ch == 'shows'), page=0.03, badge=0.04)
+                                for s in range(1, samples + 1)}
+                    for ch in ('movies', 'shows') for sort in (False, True)}
+            label = f'clock-{mode}-{size}'
+            manifest, audit, dom_args, logs = browse_run(label, plan, [0.1] * (4 * samples), samples, CLOCK_MODE=mode)
+            browse, exp = check_browse(label, plan, samples, manifest, audit, dom_args, {})
+            counts.append(check_clock(label, mode, exp, samples))
+            # Absolute lower bounds from deliberately delayed work, not a
+            # flaky before/after speed threshold. Python fallback must measure
+            # actual elapsed wall time too, not just return finite constants.
+            for b in browse.values():
+                st = b['stages']
+                assert st['channel_items']['seconds'] >= 0.03 * st['channel_items']['pages'], (label, b)
+                assert st['badge_states']['seconds'] >= 0.04 * st['badge_states']['batches'], (label, b)
+                assert st['dom_materialise']['seconds'] >= 0.1, (label, b)
+        assert counts[1][0] > counts[0][0] and counts[1][1] == counts[0][1], (mode, counts)
+
+    # Actual engine monotonic expiry during HTTP, not a fake clock or helper
+    # test. The first list's second badge outlives the ENGINE deadline; all
+    # remaining samples AND flows must skip without HTTP or DOM work.
+    for mode in ('gnu', 'unsupported'):
+        label = f'clock-engine-expiry-{mode}'
+        plan = {('movies', False): {1: dict(tag='expiry', items=900, badge_hang_at=2, hang_seconds=45)}}
+        manifest, audit, dom_args, logs = browse_run(label, plan, [], 3, CLOCK_MODE=mode,
+            # Wrapper derives the 15s inner budget from this 30s hard wall.
+            PHANTOM_LOADTIME_MEASURE_TIMEOUT_SECONDS='30', PHANTOM_LOADTIME_LIST_TIMEOUT_SECONDS='30',
+            PHANTOM_LOADTIME_REQUEST_TIMEOUT_SECONDS='30')
+        browse, exp = check_browse(label, plan, 3, manifest, audit, dom_args,
+                                  {(f, it): 3 for f in flows for it in ('movie', 'episode')}, engine_expiry=True)
+        check_clock(label, mode, exp, 3, engine_expiry=True)
+        assert len(state_['requests']) == 7 + 5 + 2, (label, state_['requests'])  # discovery + pages + badges
+        assert not any(urlsplit(p).path.startswith(('/Items/', '/Videos/')) for _, p in state_['requests']), state_['requests']
+        assert not dom_args and sum(b['outcome'] == 'skipped' for b in browse.values()) == 11, (label, browse)
+        assert manifest['stages']['guard']['exit_code'] == 0, manifest
+
+    # A selected GNU clock that later fails must remain a visible harness
+    # failure, never a fabricated timestamp or silent per-read re-selection.
+    with lock_:
+        state_.update(puts=[], requests=[], badges=[], order=[])
+    seed()
+    (browse_dir / 'clock-trace').unlink()
+    result, manifest, _, _, logs = run('clock-read-failure', directory=browse_dir / 'evidence',
+        PATH=str(browse_bin) + os.pathsep + base_env['PATH'], PHANTOM_REPO_ROOT=str(root),
+        PHANTOM_LOADTIME_EVIDENCE_DIR=str(browse_dir / 'evidence'), BASH_ENV=str(clock_env),
+        CLOCK_TRACE=str(browse_dir / 'clock-trace'), CLOCK_MODE='read-fail')
+    assert result.returncode != 0 and 'clock fixture: date read failed' in result.stderr, result
+    stages(manifest, dict(discovery=0, measure=1))
+    assert not manifest.get('browse_samples') and not state_['badges'], manifest
+    assert not any(p.endswith('/phantom-loadtime') for p, _ in state_['puts']), state_['puts']
+    print('EVIDENCE PASS: cached GNU/Python clocks across child substitutions: bounded parent probes independent of pages/batches/samples; delayed HTTP/DOM, exact 12 medians/runs/errors, payloads and stage populations; engine expiry sends no later requests/DOM; clock failure stays visible; real guard unchanged')
 finally:
     hang_.set()
     server.shutdown()

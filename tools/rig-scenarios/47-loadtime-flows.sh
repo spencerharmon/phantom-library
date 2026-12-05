@@ -207,9 +207,18 @@ case "$API" in
 esac
 
 # --- portable high-resolution wall clock (seconds, float) -------------------
+# Select ONCE in the parent, before any timed work. Assigning a cache inside
+# now_s would lose it at every $(now_s)/$(elapsed ...) command substitution.
+# Keep GNU nanoseconds and the Python wall-clock fallback; monotonic budgets
+# are independent. Only capability probes are suppressed, never clock errors.
+WALL_CLOCK_BACKEND=python3
+if date +%s.%N >/dev/null 2>&1 && clock_ns="$(date +%N 2>/dev/null)" && [ "$clock_ns" != "N" ]; then
+    WALL_CLOCK_BACKEND=date
+fi
+unset clock_ns
+readonly WALL_CLOCK_BACKEND
 now_s() {
-    # date +%s.%N is GNU-specific; fall back to python3 for portability.
-    if date +%s.%N >/dev/null 2>&1 && [ "$(date +%N)" != "N" ]; then
+    if [ "$WALL_CLOCK_BACKEND" = date ]; then
         date +%s.%N
     else
         python3 -c 'import time; print(f"{time.time():.6f}")'
