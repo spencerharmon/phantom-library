@@ -99,6 +99,7 @@ public sealed class MagnetSelector : IDisposable
     private readonly Func<PluginConfiguration> _configProvider;
     private readonly ILogger<MagnetSelector> _logger;
     private readonly ILateIndexerResultSink? _lateSink;
+    private readonly State.PhantomDb? _playbackDb;
 
     // p13-parallel-indexer-search: past-budget indexer requests outlive the
     // probe that started them. They are bounded by the per-request timeout and
@@ -115,8 +116,9 @@ public sealed class MagnetSelector : IDisposable
         QualityScorer scorer,
         IQueryTitleRepairSource titleRepair,
         ILogger<MagnetSelector> logger,
-        ILateIndexerResultSink lateSink)
-        : this(indexers, scorer, logger, () => Plugin.Instance?.Configuration ?? new PluginConfiguration(), titleRepair, lateSink)
+        ILateIndexerResultSink lateSink,
+        State.PhantomDb playbackDb)
+        : this(indexers, scorer, logger, () => Plugin.Instance?.Configuration ?? new PluginConfiguration(), titleRepair, lateSink, playbackDb)
     {
     }
 
@@ -129,7 +131,8 @@ public sealed class MagnetSelector : IDisposable
         ILogger<MagnetSelector> logger,
         Func<PluginConfiguration> configProvider,
         IQueryTitleRepairSource? titleRepair = null,
-        ILateIndexerResultSink? lateSink = null)
+        ILateIndexerResultSink? lateSink = null,
+        State.PhantomDb? playbackDb = null)
     {
         _indexers = indexers ?? throw new ArgumentNullException(nameof(indexers));
         _scorer = scorer ?? throw new ArgumentNullException(nameof(scorer));
@@ -137,6 +140,7 @@ public sealed class MagnetSelector : IDisposable
         _configProvider = configProvider ?? throw new ArgumentNullException(nameof(configProvider));
         _titleRepair = titleRepair;
         _lateSink = lateSink;
+        _playbackDb = playbackDb;
         _lifetime = _lifetimeCts.Token;
     }
 
@@ -559,7 +563,8 @@ public sealed class MagnetSelector : IDisposable
             return MagnetProbeResult.DefinitiveUnavailable();
         }
 
-        return MagnetProbeResult.Available(candidates);
+        return MagnetProbeResult.Available(_playbackDb is null ? candidates
+            : await _playbackDb.PenalisePlaybackCandidatesAsync(candidates, c => c.InfoHash, ct).ConfigureAwait(false));
     }
 
     private static void Collect(List<FanOutRequest> pending, List<FanOutRequest> collected, FanOutRequest req)

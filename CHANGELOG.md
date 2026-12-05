@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed page/playback left nothing at all.
 
 ### Fixed
+- Plugin 0.5.7.60: a pending **Switch source** survives stats collapse/expand and
+  tab hide/show, preserving same-position resume for movies and episodes. Switch
+  identity now follows playback, not the polling timer; closing/replacing playback
+  still cancels stale UI actions. Failed switches restore previously playing video
+  and retain an actionable error (including blocked autoplay) across stats polls.
 - Home loads no longer wipe the phantom catalogue. Both channels were marked
   `ISupportsLatestMedia`, so every Home load ran core's latest refresh, which
   queries the userless channel root and DELETES every existing channel BaseItem
@@ -56,6 +61,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   See `docs/tasks/p0-indexed-batch-availability.md` for query inventory and checks.
 
 ### Added
+- Plugin 0.5.7.60: sustained-stall detection and ranked alternatives in the player
+  stats overlay, with one-click **Switch source** resuming at the current position
+  for movies and episodes. Reuses reject→next/shared-hash protection; records
+  `stall`/`user_switch` candidate feedback, penalises scoring, and emits both on
+  the P12 playback outcome series. Configurable window/buffer thresholds; no
+  schema change or wipe. See `docs/tasks/p14-stall-switch-source.md`.
 - Plugin 0.5.7.52: shared PostgreSQL per-indexer admission/backoff for Torrentio
   and every discovered Prowlarr indexer. Honours Retry-After and indexerstatus
   disabled-until, backs off repeated errors, probes recovery and prioritises

@@ -17,7 +17,7 @@ FLOWS = ("materialise_then_play", "play_already_materialised")
 ITEMS = ("movie", "episode")
 CAUSES = ("success", "availability_abstain", "no_candidate", "magnet_dead_stale",
           "gostream_register_fail", "gostream_cannot_fetch", "first_byte_timeout",
-          "plugin_host_error")
+          "plugin_host_error", "stall", "user_switch")
 TEMPERATURE = {"materialise_then_play": "cold", "play_already_materialised": "warm"}
 CANONICAL = set(itertools.product(FLOWS, ITEMS, CAUSES))
 
@@ -60,7 +60,7 @@ def interval_reasons(identity, current, timestamps, previous, previous_stamps):
     before = {key: value for (who, key), (_, value) in previous.items() if who == identity}
     reasons = []
     if set(before) != set(current):
-        reasons.append(f"tuple-set mismatch previous={len(before)}/32 current={len(current)}/32"
+        reasons.append(f"tuple-set mismatch previous={len(before)}/{len(CANONICAL)} current={len(current)}/{len(CANONICAL)}"
                        f" only_previous={sorted(set(before) - set(current))}"
                        f" only_current={sorted(set(current) - set(before))}")
     old = {previous_stamps[identity, key][1] for key in before}
@@ -306,7 +306,7 @@ def main():
                   "COUNTER_DISCONTINUITY" if discontinuities else "OK")
         unhealthy |= (role == "serving" and not current) or (
             bool(current) and (not complete or stale or incoherent or bool(discontinuities)))
-        print(f"instance={name} role={role} status={status} coverage={len(current)}/32")
+        print(f"instance={name} role={role} status={status} coverage={len(current)}/{len(CANONICAL)}")
         print(f"  sample_age_seconds={max(ages) if ages else 'unavailable'}")
         if current and not complete:
             print(f"  missing_tuples={sorted(CANONICAL - current.keys())}")

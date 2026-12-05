@@ -120,6 +120,9 @@ public sealed record PhantomSourceOperationResult
 public sealed class PhantomSourceManager
 {
     private static readonly TimeSpan OperatorRejectedRetry = TimeSpan.FromDays(3650);
+    // Fixed stripes bound memory and serialize reject/switch in this host before
+    // the materialiser's durable in-flight claim is established.
+    private readonly SemaphoreSlim[] _rejectLocks = Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
 
     private readonly PhantomDb _db;
     private readonly MagnetSelector _magnetSelector;
@@ -330,7 +333,19 @@ public sealed class PhantomSourceManager
                 : "Phantom materialisation state reset");
     }
 
-    public async Task<PhantomSourceOperationResult> RejectCurrentAsync(string externalId, CancellationToken ct)
+    public Task<PhantomSourceOperationResult> RejectCurrentAsync(string externalId, CancellationToken ct)
+        => RejectCurrentAsync(externalId, null, ct);
+
+    public async Task<PhantomSourceOperationResult> RejectCurrentAsync(string externalId, string? expectedHash, CancellationToken ct)
+    {
+        var gate = _rejectLocks[(uint)StringComparer.Ordinal.GetHashCode(externalId) % (uint)_rejectLocks.Length];
+        if (!await gate.WaitAsync(0, ct).ConfigureAwait(false))
+            return Result(PhantomSourceOperationStatus.InFlight, "in_flight", "Source change already in flight");
+        try { return await RejectCurrentCoreAsync(externalId, expectedHash, ct).ConfigureAwait(false); }
+        finally { gate.Release(); }
+    }
+
+    private async Task<PhantomSourceOperationResult> RejectCurrentCoreAsync(string externalId, string? expectedHash, CancellationToken ct)
     {
         if (!TryResolveKey(externalId, out var key))
         {
@@ -352,6 +367,17 @@ public sealed class PhantomSourceManager
 
         var cfg = _configProvider();
         var cacheKey = CacheKey(key, imdb, cfg.SourcePickerPreset);
+        if (expectedHash is not null)
+        {
+            // Playback actions require the witnessed winner, never the mutable
+            // availability recommendation (including on legacy/unbound rows).
+            var source = await _db.GetMaterialisedSourceAsync(current.Value.State, ct).ConfigureAwait(false);
+            var hash = Playback.PlayerStatsService.NormaliseInfoHash(source?.InfoHash);
+            if (hash is null || !string.Equals(hash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                return Result(PhantomSourceOperationStatus.InFlight, "source_changed", "Playing source changed; refresh stats");
+            await _db.RecordCandidatePlaybackOutcomeAsync(hash, key.Type, "user_switch", ct).ConfigureAwait(false);
+        }
+
         var now = DateTimeOffset.UtcNow;
         await _db.MarkMagnetFailedAsync(
             new MagnetFailureKey(cacheKey.TmdbId, cacheKey.ImdbId, cacheKey.Type, cacheKey.Season, cacheKey.Episode, cacheKey.Preset, current.Value.Entry.Magnet),
@@ -519,7 +545,7 @@ public sealed class PhantomSourceManager
             state.StubPath,
             infoHash,
             ct).ConfigureAwait(false);
-        if (refs == 0)
+        if (refs == 0 && !await _db.HasOtherMaterialisedSourceHashAsync(key.TmdbId, key.Type, key.SeasonSentinel, key.EpisodeSentinel, infoHash, ct).ConfigureAwait(false))
         {
             await _gostream.RemoveAsync(state.StubPath, ct).ConfigureAwait(false);
         }
@@ -656,6 +682,8 @@ public sealed class PhantomSourceManager
             }
         }
 
+        result = (await _db.PenalisePlaybackCandidatesAsync(result, c => c.Candidate.InfoHash, ct).ConfigureAwait(false))
+            .Select((c, i) => c with { Rank = i + 1 }).ToList();
         return result.Count > 0
             ? (result, null, null)
             : (result, probe?.ErrorKind, probe?.ErrorMessage);
@@ -699,8 +727,15 @@ public sealed class PhantomSourceManager
             return null;
         }
 
-        var entry = await _db.GetCachedMagnetAsync(CacheKey(key, imdb, _configProvider().SourcePickerPreset), ct)
-            .ConfigureAwait(false);
+        var snapshot = await _db.GetMaterialisedSourceAsync(state, ct).ConfigureAwait(false);
+        var entry = snapshot is null
+            ? await _db.GetCachedMagnetAsync(CacheKey(key, imdb, _configProvider().SourcePickerPreset), ct).ConfigureAwait(false)
+            : new MagnetCacheEntry
+            {
+                Magnet = snapshot.Magnet, InfoHash = snapshot.InfoHash, Size = snapshot.Size,
+                Seeders = snapshot.Seeders, Indexer = snapshot.Indexer, CachedAt = state.MaterialisedAt,
+                Ttl = TimeSpan.MaxValue, Source = "materialised",
+            };
         return (state, entry);
     }
 

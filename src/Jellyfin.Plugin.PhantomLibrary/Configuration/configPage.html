@@ -266,6 +266,17 @@
                         </div>
                     </fieldset>
 
+                    <fieldset>
+                        <legend>Playback stall recovery</legend>
+                        <div class="inputContainer">
+                            <label class="inputLabel" for="PlaybackStallWindowSeconds">Sustained stall window (seconds)</label>
+                            <input id="PlaybackStallWindowSeconds" type="number" min="2" max="120" is="emby-input" />
+                        </div>
+                        <div class="inputContainer">
+                            <label class="inputLabel" for="PlaybackStallBufferSeconds">Buffer underrun threshold (seconds)</label>
+                            <input id="PlaybackStallBufferSeconds" type="number" min="0" max="30" step="0.1" is="emby-input" />
+                        </div>
+                    </fieldset>
                     <div>
                         <button is="emby-button" type="submit" class="raised button-submit block">
                             <span>Save</span>
@@ -295,6 +306,8 @@
                             document.querySelector('#PreferredResolution').value = cfg.PreferredResolution || '1080p';
                             document.querySelector('#ResolutionFallbackOrder').value = cfg.ResolutionFallbackOrder || '1080p,720p,480p,2160p,4k,unknown';
                             document.querySelector('#SeederWeight').value = cfg.SeederWeight || 3;
+                            document.querySelector('#PlaybackStallWindowSeconds').value = cfg.PlaybackStallWindowSeconds ?? 12;
+                            document.querySelector('#PlaybackStallBufferSeconds').value = cfg.PlaybackStallBufferSeconds ?? 1;
                             document.querySelector('#MinSeeders').value = cfg.MinSeeders;
                             document.querySelector('#MinSizeGb1080p').value = cfg.MinSizeGb1080p;
                             document.querySelector('#MinSizeGb4K').value = cfg.MinSizeGb4K;
@@ -336,6 +349,8 @@
                         e.preventDefault();
                         Dashboard.showLoadingMsg();
                         ApiClient.getPluginConfiguration(PluginId).then(function (cfg) {
+                            cfg.PlaybackStallWindowSeconds = parseInt(document.querySelector('#PlaybackStallWindowSeconds').value, 10);
+                            cfg.PlaybackStallBufferSeconds = parseFloat(document.querySelector('#PlaybackStallBufferSeconds').value);
                             cfg.TmdbApiKey = document.querySelector('#TmdbApiKey').value;
                             cfg.GostreamBaseUrl = document.querySelector('#GostreamBaseUrl').value;
                             cfg.GostreamApiToken = document.querySelector('#GostreamApiToken').value;

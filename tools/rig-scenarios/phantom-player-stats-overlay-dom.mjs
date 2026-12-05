@@ -158,7 +158,7 @@ function boot({ responder, clock, dom = makeDom(), apiClient = null, loadBadges 
     win.setInterval = () => 0;
     win.clearInterval = () => {};
     win.ApiClient = apiClient || {
-        getUrl: (p) => 'http://127.0.0.1:18096/' + p,
+        getUrl: (p, q) => 'http://127.0.0.1:18096/' + p + (q ? '?' + new URLSearchParams(q) : ''),
         ajax: (opts) => {
             calls.push({ ...opts, at: clock.now() });
             return Promise.resolve().then(() => responder(opts, calls.length));
@@ -527,8 +527,221 @@ async function offline() {
 /* ------------------------------------------------------------------ main */
 // Live testing lives ONLY in browser/player-stats.mjs (real installed web +
 // Chromium), never in this simulated-DOM harness.
-if (process.argv.length > 2) throw new Error('No live/skip mode; run scenario 52 for real browser playback');
+if (process.argv.slice(2).some(a => a !== '--stall-switch')) throw new Error('No live/skip mode; run scenario 52 for real browser playback');
 await offline();
+if (process.argv.includes('--stall-switch')) {
+    for (const response of [movieOk, episodeOk]) {
+        for (const mode of ['success', 'conflict', 'closed', 'toggle', 'background', 'collapsed', 'hidden', 'playing']) {
+            await test(`${response().type} stall suggestions and switch (${mode})`, async () => {
+                const clock = virtualClock();
+                const stats = response({ stalled: true, suggestions: [
+                    { title: '<img src=x>best', seeders: 200, sizeBytes: 1073741824 },
+                    { title: 'second', seeders: 10, sizeBytes: 2147483648 }
+                ] });
+                let complete;
+                const pending = new Promise(r => { complete = r; });
+                const h = boot({ clock, dom: makeDom({ width: response().type === 'episode' ? 390 : 1440 }), responder: opts => {
+                    if (opts.type === 'GET') return stats;
+                    if (opts.url.includes('SwitchSource')) {
+                        if (mode === 'conflict') throw { status: 409 };
+                        return pending;
+                    }
+                    return {};
+                } });
+                const video = h.openPlayer();
+                let paused = 0;
+                video.currentTime = 45.5;
+                video.pause = () => { paused++; };
+                video.play = () => Promise.resolve();
+                await flush();
+                const recovery = [...h.root().walk()].find(n => n.className === 'pps-recovery');
+                const button = [...h.root().walk()].find(n => n.className === 'pps-switch');
+                assert(recovery.textContent.indexOf('200 seeders') < recovery.textContent.indexOf('10 seeders'), 'ranked seeders/size shown');
+                assert(recovery.textContent.includes('1.0 GB'), 'candidate size');
+                eq(h.doc.getElementsByTagName('img').length, 0, 'suggestion XSS escaped');
+                button.dispatch('click');
+                button.dispatch('click');
+                await flush();
+                eq(h.calls.filter(c => c.url.includes('SwitchSource')).length, 1, 'one switch for double click');
+                const request = JSON.parse(h.calls.find(c => c.url.includes('SwitchSource')).data);
+                eq(request.positionTicks, 455000000, 'current browser position captured');
+                eq(request.expectedHash, stats.source.infoHash, 'witness hash sent');
+                eq(paused, 1, 'old playback frozen at click');
+                if (mode === 'closed') h.closePlayer();
+                if (mode === 'toggle') { h.api.setCollapsed(true); h.api.setCollapsed(false); await flush(); }
+                if (mode === 'background') { h.setHidden(true); h.setHidden(false); await flush(); }
+                if (mode === 'collapsed') h.api.setCollapsed(true);
+                if (mode === 'hidden') h.setHidden(true);
+                if (mode === 'playing') { h.api.setCollapsed(true); video.dispatch('playing'); h.api.setCollapsed(false); await flush(); }
+                complete({ sessionId: 'own-device', itemId: stats.itemId, positionTicks: 455000000 });
+                await flush();
+                const plays = h.calls.filter(c => c.url.includes('Sessions/'));
+                const succeeds = !['conflict', 'closed'].includes(mode);
+                eq(plays.length, succeeds ? 1 : 0, 'still-open playback resumes despite polling lifecycle changes');
+                if (succeeds) {
+                    const query = new URL(plays[0].url).searchParams;
+                    eq(query.get('StartPositionTicks'), '455000000', 'same position passed to Jellyfin PlayNow');
+                    eq(query.get('ItemIds'), stats.itemId, 'same item reopened via PlaybackInfo');
+                    eq(query.get('PlayCommand'), 'PlayNow', 'normal Jellyfin playback command');
+                }
+                if (mode === 'conflict') assert(recovery.textContent.includes('in progress'), '409 visible');
+            });
+        }
+    }
+}
+// Hold real shim requests across UI and playback boundaries. A failed request
+// must recover only its own paused player, and an obsolete finally must not
+// unlock a new switch. Both item kinds run every case, including mobile layout.
+if (process.argv.includes('--stall-switch')) {
+    function fixture(response, { wasPaused = false, playBlocked = false, playNowFailure = false } = {}) {
+        const clock = virtualClock();
+        let stats = response({ stalled: true });
+        const pending = [], pendingStats = [];
+        let holdStats = false;
+        const h = boot({ clock, dom: makeDom({ width: response().type === 'episode' ? 390 : 1440 }), responder: opts => {
+            if (opts.type === 'GET') return holdStats ? new Promise(resolve => pendingStats.push(resolve)) : stats;
+            if (opts.url.includes('SwitchSource')) return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+            if (playNowFailure) throw { status: 500 };
+            return {};
+        } });
+        function attach(video) {
+            video.currentTime = 45.5;
+            video.paused = wasPaused;
+            video.playCalls = 0;
+            video.pause = () => { video.paused = true; };
+            video.play = () => {
+                video.playCalls++;
+                if (playBlocked) return Promise.reject(new Error('autoplay blocked'));
+                video.paused = false;
+                return Promise.resolve();
+            };
+            return video;
+        }
+        const video = attach(h.openPlayer());
+        return { h, clock, video, pending, pendingStats, attach,
+            holdStats: () => { holdStats = true; },
+            stats: value => { stats = value; },
+            button: () => [...h.root().walk()].find(n => n.className === 'pps-switch'),
+            recovery: () => [...h.root().walk()].find(n => n.className === 'pps-recovery'),
+            resume: () => h.calls.filter(c => c.url.includes('Sessions/')),
+            success: () => ({ sessionId: 'own-device', itemId: stats.itemId, positionTicks: 455000000 }) };
+    }
+    function changeUi(f, mode) {
+        if (mode === 'toggle' || mode === 'collapsed') {
+            f.h.api.setCollapsed(true);
+            if (mode === 'toggle') f.h.api.setCollapsed(false);
+        }
+        if (mode === 'background' || mode === 'hidden') {
+            f.h.setHidden(true);
+            if (mode === 'background') f.h.setHidden(false);
+        }
+    }
+    for (const response of [movieOk, episodeOk]) {
+        for (const failure of ['conflict', 'unavailable', 'play-now', 'play-blocked', 'already-paused']) {
+            for (const mode of ['toggle', 'background', 'collapsed', 'hidden']) {
+                await test(`${response().type} switch failure ${failure} after ${mode} recovers without freezing`, async () => {
+                    const f = fixture(response, { wasPaused: failure === 'already-paused',
+                        playBlocked: failure === 'play-blocked', playNowFailure: failure === 'play-now' });
+                    await flush();
+                    f.button().dispatch('click');
+                    await flush();
+                    changeUi(f, mode);
+                    await flush();
+                    if (failure === 'play-now') f.pending[0].resolve(f.success());
+                    else f.pending[0].reject({ status: failure === 'conflict' ? 409 : 422 });
+                    await flush();
+                    eq(f.resume().length, failure === 'play-now' ? 1 : 0, 'only accepted switch requests PlayNow');
+                    eq(f.video.playCalls, failure === 'already-paused' ? 0 : 1, 'restore previously playing video exactly once');
+                    eq(f.video.paused, ['already-paused', 'play-blocked'].includes(failure), 'no silent freeze or unpause of user pause');
+                    eq(f.button().disabled, false, 'retry enabled');
+                    assert(f.recovery().textContent.includes(failure === 'conflict' ? 'in progress' : 'failed'), 'visible failure explanation');
+                    if (failure === 'play-blocked') assert(f.recovery().textContent.includes('use Play'), 'autoplay failure actionable');
+                    f.h.setHidden(false);
+                    f.h.api.setCollapsed(false);
+                    // Healthy/paused stats must not overwrite an unacknowledged error.
+                    f.stats(response({ stalled: false }));
+                    await f.clock.advance(6000);
+                    eq(f.recovery().style.display, '', 'error remains after polling resumes');
+                    assert(f.recovery().textContent.includes('retry'), 'failure survives re-render');
+                });
+            }
+        }
+        for (const mode of ['closed', 'reopened', 'new-video', 'loadstart', 'hidden-loadstart', 'changed-item', 'changed-session']) {
+            for (const outcome of ['success', 'failure']) {
+                await test(`${response().type} obsolete switch ${outcome} after ${mode} never resumes a replaced player`, async () => {
+                    const f = fixture(response);
+                    await flush();
+                    if (mode === 'changed-item' || mode === 'changed-session') {
+                        f.holdStats();
+                        await f.clock.advance(3000);
+                    }
+                    f.button().dispatch('click');
+                    await flush();
+                    if (mode === 'closed' || mode === 'reopened') f.h.closePlayer();
+                    if (mode === 'reopened') f.attach(f.h.openPlayer());
+                    if (mode === 'new-video') {
+                        const parent = f.video.parentNode;
+                        f.video.remove();
+                        const next = f.h.doc.createElement('video');
+                        next.className = 'htmlvideoplayer';
+                        parent.appendChild(f.attach(next)); // no sync yet: DOM identity must suffice
+                    }
+                    if (mode === 'hidden-loadstart') f.h.setHidden(true);
+                    if (mode.endsWith('loadstart')) f.video.dispatch('loadstart');
+                    if (mode === 'changed-item' || mode === 'changed-session') {
+                        // Model a stats response already in flight at click time.
+                        f.pendingStats[0](response({ stalled: true,
+                            itemId: mode === 'changed-item' ? 'bbbb' : 'aaaa',
+                            playSessionId: mode === 'changed-session' ? 'next-session' : null }));
+                        await flush();
+                    }
+                    if (outcome === 'success') f.pending[0].resolve(f.success());
+                    else f.pending[0].reject({ status: 422 });
+                    await flush();
+                    eq(f.resume().length, 0, 'no PlayNow after playback boundary');
+                    eq(f.video.playCalls, 0, 'no fallback play of detached/replaced media');
+                    assert(!f.recovery().textContent.includes('failed'), 'old errors do not leak into new playback');
+                });
+            }
+        }
+        await test(`${response().type} old finally cannot release a newer switch`, async () => {
+            const f = fixture(response);
+            await flush();
+            f.button().dispatch('click');
+            await flush();
+            f.h.closePlayer();
+            f.attach(f.h.openPlayer());
+            await flush();
+            f.button().dispatch('click');
+            await flush();
+            eq(f.pending.length, 2, 'new playback can switch independently');
+            f.pending[0].reject({ status: 409 });
+            await flush();
+            eq(f.button().disabled, true, 'old finally did not unlock new operation');
+            f.button().dispatch('click');
+            await flush();
+            eq(f.pending.length, 2, 'new operation still coalesces double click');
+            f.pending[1].resolve(f.success());
+            await flush();
+            eq(f.resume().length, 1, 'only current playback resumed');
+            eq(f.button().disabled, false, 'current completion unlocks');
+        });
+        await test(`${response().type} synchronous ApiClient error uses recovery path`, async () => {
+            const f = fixture(response);
+            await flush();
+            const ajax = f.h.win.ApiClient.ajax;
+            f.h.win.ApiClient.ajax = opts => {
+                if (opts.url.includes('SwitchSource')) throw new Error('connection unavailable');
+                return ajax(opts);
+            };
+            f.button().dispatch('click');
+            await flush();
+            eq(f.video.playCalls, 1, 'restores playback after synchronous failure');
+            eq(f.button().disabled, false, 'retry enabled after synchronous failure');
+            assert(f.recovery().textContent.includes('failed'), 'error surfaced');
+        });
+    }
+}
 const failed = results.filter((r) => !r[0]).length;
 console.log(`\n${results.length - failed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

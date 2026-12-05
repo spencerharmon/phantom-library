@@ -4,12 +4,20 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.PhantomLibrary.Playback;
+using Jellyfin.Plugin.PhantomLibrary.Sources;
+using System.Text.Json.Serialization;
 using MediaBrowser.Controller.Session;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Jellyfin.Plugin.PhantomLibrary.Api;
+
+public sealed record SwitchSourceRequest(string ExpectedHash, long PositionTicks);
+public sealed record SwitchSourceResponse(
+    [property: JsonPropertyName("positionTicks")] long PositionTicks,
+    [property: JsonPropertyName("itemId")] Guid ItemId,
+    [property: JsonPropertyName("sessionId")] string SessionId);
 
 /// <summary>
 /// p14-player-stats-overlay (ROI P14): live source + stream-health visibility in
@@ -47,12 +55,14 @@ public sealed class PhantomLibraryPlayerStatsController : ControllerBase
 
     private readonly PlayerStatsService _stats;
     private readonly ISessionManager _sessions;
+    private readonly PhantomSourceManager? _sources;
 
     /// <summary>Initializes a new instance of the <see cref="PhantomLibraryPlayerStatsController"/> class.</summary>
-    public PhantomLibraryPlayerStatsController(PlayerStatsService stats, ISessionManager sessions)
+    public PhantomLibraryPlayerStatsController(PlayerStatsService stats, ISessionManager sessions, PhantomSourceManager? sources = null)
     {
         _stats = stats ?? throw new ArgumentNullException(nameof(stats));
         _sessions = sessions ?? throw new ArgumentNullException(nameof(sessions));
+        _sources = sources;
     }
 
     /// <summary>Serves the player stats overlay shim.</summary>
@@ -144,6 +154,33 @@ public sealed class PhantomLibraryPlayerStatsController : ControllerBase
         return result.Status == PlayerStatsStatus.ItemNotFound ? NotFound(result) : Ok(result);
     }
 
+    /// <summary>Reject the witnessed playing source and materialise the next candidate.
+    /// Only the caller's current device session may mutate playback.</summary>
+    [HttpPost("PlayerStats/{itemId}/SwitchSource")]
+    [Authorize]
+    public async Task<IActionResult> SwitchSource(Guid itemId, [FromBody] SwitchSourceRequest request, CancellationToken ct = default)
+    {
+        NoStore();
+        if (!TryGetUserId(out var userId)) return Unauthorized();
+        var device = Claim(DeviceIdClaim);
+        var session = PlayingSessionsOf(userId).FirstOrDefault(s => NowPlayingId(s) == itemId
+            && !string.IsNullOrEmpty(device) && s.DeviceId == device);
+        if (session is null) return StatusCode(StatusCodes.Status403Forbidden);
+        if (request.PositionTicks < 0 || PlayerStatsService.NormaliseInfoHash(request.ExpectedHash) is not { } hash)
+            return BadRequest();
+        var item = session.FullNowPlayingItem;
+        if (item is null || !PlayerStatsService.TryParsePlayable(item, out _) || _sources is null) return NotFound();
+        var position = item.RunTimeTicks is > 0 ? Math.Min(request.PositionTicks, item.RunTimeTicks.Value) : request.PositionTicks;
+        var result = await _sources.RejectCurrentAsync(item.ExternalId, hash, ct).ConfigureAwait(false);
+        return result.Status switch
+        {
+            PhantomSourceOperationStatus.Success => Ok(new SwitchSourceResponse(position, itemId, session.Id)),
+            PhantomSourceOperationStatus.InFlight or PhantomSourceOperationStatus.NoCurrent => Conflict(new { code = result.Code }),
+            PhantomSourceOperationStatus.NotFound => NotFound(),
+            _ => UnprocessableEntity(new { code = result.Code }),
+        };
+    }
+
     private SessionInfo[] PlayingSessionsOf(Guid userId)
     {
         if (userId == Guid.Empty)
@@ -162,7 +199,7 @@ public sealed class PhantomLibraryPlayerStatsController : ControllerBase
     private static PlayerPlaybackContext ContextOf(SessionInfo s, string? playSessionId)
         => new(
             true,
-            playSessionId,
+            playSessionId ?? s.Id,
             s.PlayState?.MediaSourceId,
             s.PlayState?.IsPaused,
             s.PlayState?.PositionTicks);

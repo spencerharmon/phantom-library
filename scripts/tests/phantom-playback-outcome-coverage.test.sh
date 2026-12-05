@@ -17,7 +17,7 @@ subprocess.run(["bash", "-n", str(engine)], check=True)
 flows = ("materialise_then_play", "play_already_materialised")
 items = ("movie", "episode")
 causes = ("success", "availability_abstain", "no_candidate", "magnet_dead_stale",
-          "gostream_register_fail", "gostream_cannot_fetch", "first_byte_timeout", "plugin_host_error")
+          "gostream_register_fail", "gostream_cannot_fetch", "first_byte_timeout", "plugin_host_error", "stall", "user_switch")
 expected = [{"labels": {"instance": "serving.example.com", "job": "playback"}, "role": "serving"},
             {"labels": {"instance": "inactive.example.com", "job": "playback"}, "role": "inactive"}]
 
@@ -77,6 +77,15 @@ def case(name, data, code, contains, excludes=(), options=(), stdin=None, exact_
 promotion = rows()
 promotion[0]["value"][1] = "900"
 promotion[6]["value"][1] = "100"
+for item in items:
+    recovery = rows()
+    for row in recovery:
+        m = row["metric"]
+        if m["flow"] == "play_already_materialised" and m["item_type"] == item:
+            row["value"][1] = {"stall": "80", "user_switch": "30"}.get(m["cause"], "0")
+    case(f"playback recovery errors included {item}", fixture(recovery), 0,
+         ["attempts=110 errors=110 error_rate=100.000000%", "cause_ranking=stall:80, user_switch:30"])
+
 case("current serving role cannot attribute historical dev traffic", fixture(promotion), 0,
      ["attempts=1000 errors=100 error_rate=10.000000%", "cumulative attribution=unattributed",
       "cause_ranking=withheld (unattributed)"], ["first_byte_timeout:100", "no organic traffic"],
@@ -84,10 +93,10 @@ case("current serving role cannot attribute historical dev traffic", fixture(pro
 
 
 case("fresh zeros", fixture(), 0,
-     ["coverage=32/32", "sample_age_seconds=10", "attempts=0 errors=0 error_rate=undefined (no observed attempts)",
+     ["coverage=40/40", "sample_age_seconds=10", "attempts=0 errors=0 error_rate=undefined (no observed attempts)",
       "no organic traffic yet observed"], ["error_rate=0", "cause_ranking="])
 case("serving absent, inactive zeros", fixture(rows(1)), 2,
-     ["role=serving status=UNINSTRUMENTED coverage=0/32", "role=inactive status=OK coverage=32/32"],
+     ["role=serving status=UNINSTRUMENTED coverage=0/40", "role=inactive status=OK coverage=40/40"],
      ["error_rate=0"])
 case("no series anywhere", fixture([]), 2, ["UNINSTRUMENTED", "ABSENT (inactive)"])
 historical = rows(1)[:1]
@@ -101,7 +110,7 @@ raw_window = rows()
 for row in raw_window:
     row["metric"].pop("__name__")
 case("raw max_over_time window", fixture(window=raw_window), 0,
-     ["coverage=32/32", "attempts=0 errors=0 error_rate=undefined (no observed attempts)"],
+     ["coverage=40/40", "attempts=0 errors=0 error_rate=undefined (no observed attempts)"],
      ["aged-out/stale", "cause_ranking="])
 raw_historical = copy.deepcopy(historical)
 raw_historical[0]["metric"].pop("__name__")
@@ -127,7 +136,7 @@ for flow, item in itertools.product(flows, items):
          options=("--min-attempts", "101"))
     incomplete = [r for r in rows() if not (r["metric"]["flow"] == flow and r["metric"]["item_type"] == item)]
     case(f"incomplete parity {flow}/{item}", fixture(incomplete), 2,
-         ["status=INCOMPLETE coverage=24/32", "missing_tuples=", "error_rate=unavailable"], ["cause_ranking="])
+         ["status=INCOMPLETE coverage=30/40", "missing_tuples=", "error_rate=unavailable"], ["cause_ranking="])
 
 slice_names = {("materialise_then_play", "movie"): "cold-movie", ("materialise_then_play", "episode"): "cold-episode",
                ("play_already_materialised", "movie"): "warm-movie", ("play_already_materialised", "episode"): "warm-episode"}
@@ -199,7 +208,7 @@ case("inactive volume cannot unlock serving ranking", fixture(rows() + inactive)
 two_serving = fixture(rows() + rows(1))
 two_serving["expected"][1]["role"] = "serving"
 two_serving["instant"]["data"]["result"][1]["value"][1] = "101"
-two_serving["instant"]["data"]["result"][34]["value"][1] = "5"
+two_serving["instant"]["data"]["result"][len(rows()) + 2]["value"][1] = "5"
 case("two serving instances keep separate volume and ranking", two_serving, 0,
      ["attempts=101 errors=101 error_rate=100.000000%", "cause_ranking=availability_abstain:101",
       "attempts=5 errors=5 error_rate=100.000000%", "insufficient attributed volume"],
@@ -236,9 +245,9 @@ for flow, item in itertools.product(flows, items):
             row["value"][1] = "990"
             mixed_source["timestamps"]["data"]["result"].append(row)
         case(f"day19 mixed source {role} {label}", mixed_source, 2,
-             [f"role={role} status=INCOHERENT coverage=32/32",
+             [f"role={role} status=INCOHERENT coverage=40/40",
               "INCOHERENT source timestamps: min=880 max=990 skew_seconds=110",
-              f"role={'inactive' if role == 'serving' else 'serving'} status=OK coverage=32/32",
+              f"role={'inactive' if role == 'serving' else 'serving'} status=OK coverage=40/40",
               "attempts=0 errors=0 error_rate=undefined (no observed attempts)"],
              ["9.173479%", "first_byte_timeout:101", "attempts=1101"], exact_slices=1)
     case(f"coherent control {label}", day19(0, flow, item, "880", "880"), 0,
@@ -269,7 +278,7 @@ for flow, item, cause, identity in itertools.product(flows, items, causes, (0, 1
     diagnostic = (f"COUNTER_DISCONTINUITY tuple={(flow, item, cause)} "
                   f"current={1000 if cause == 'success' else 0} window_max={1101 if cause == 'success' else 101}")
     case(f"counter discontinuity {role} {slice_names[flow, item]} {cause}", data, 2,
-         [f"role={role} status=COUNTER_DISCONTINUITY coverage=32/32", diagnostic,
+         [f"role={role} status=COUNTER_DISCONTINUITY coverage=40/40", diagnostic,
           "counter continuity not established", "error_rate=unavailable"],
          ["error_rate=0.000000%", "none (no errors)", "aged-out/stale"], exact_slices=identity)
 
@@ -374,9 +383,9 @@ for flow, item, cause in itertools.product(flows, items, causes):
           " interval_ranking=no_candidate:200"],
          [interval_line])
 case("interval mismatch missing previous tuple", interval_fixture(now_rows, then_rows[1:]), 2,
-     ["INTERVAL_DISCONTINUITY tuple-set mismatch previous=31/32 current=32/32"], ["interval aggregate("])
+     ["INTERVAL_DISCONTINUITY tuple-set mismatch previous=39/40 current=40/40"], ["interval aggregate("])
 case("interval mismatch inactive vanished", interval_fixture(now_rows, then_rows + rows(1)), 2,
-     ["INTERVAL_DISCONTINUITY tuple-set mismatch previous=32/32 current=0/32"], [])
+     ["INTERVAL_DISCONTINUITY tuple-set mismatch previous=40/40 current=0/40"], [])
 case("interval equal source time", interval_fixture(now_rows, then_rows, 995, "990"), 2,
      ["INTERVAL_DISCONTINUITY tuple=", "not earlier than current 990"], ["interval aggregate("])
 incoherent_previous = interval_fixture(now_rows, then_rows)
@@ -435,7 +444,7 @@ peer_now = set_values(rows(1), {(*cold, "no_candidate"): "300"})
 peer_then = set_values(rows(1), {(*cold, "no_candidate"): "100"})
 peer_data = interval_fixture(now_rows + peer_now, then_rows + peer_then)
 peer_data["expected"][1]["role"] = "serving"
-for row in peer_data["previous-timestamps"]["data"]["result"][:32]:
+for row in peer_data["previous-timestamps"]["data"]["result"][:40]:
     row["value"][1] = "479"
 case("interval stale previous preserves healthy peer", peer_data, 2,
      ["INTERVAL_STALE_PREVIOUS previous_sample_age_seconds=121 max_age=120",

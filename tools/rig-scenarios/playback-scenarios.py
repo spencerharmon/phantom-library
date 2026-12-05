@@ -254,7 +254,22 @@ def materialise(item, kind, channel, folder=None):
         assert stats["source"]["indexer"] == "rig-cache", stats
         assert stats["stream"]["state"] == "streaming", stats
         api(f"/Users/{USER}/Items/{guid(item)}/UserData", {"PlaybackPositionTicks": 0, "Played": False}, user=True)
+        if os.environ.get("PHANTOM_P14_SWITCH") == "1":
+            now = int(time.time())
+            DB.upsert("source_candidates", ("tmdb_id", "type", "season", "episode", "preset", "magnet"),
+                dict(tmdb_id=99000001 if kind == "movie" else 99100001, type=kind,
+                    season=-1 if kind == "movie" else 1, episode=-1 if kind == "movie" else 1,
+                    preset="gostream-default", magnet="magnet:?xt=urn:btih:" + "4" * 40,
+                    info_hash="4" * 40, indexer="rig-recovery", title="Recovery 1080p S01E01",
+                    seeders=80, size=5 * 1024**3, rank=2, source="rig-recovery", fetched_at=now,
+                    expires_at=now+604800, validation_status="unknown", validation_policy_version="unknown"))
         subprocess.run(["node", str(Path(__file__).parent / "browser/player-stats.mjs"), item["Id"], kind, str(OUT)], check=True)
+        if os.environ.get("PHANTOM_P14_SWITCH") == "1":
+            old_hash = ("1" if kind == "movie" else "2") * 40
+            for outcome in ("stall", "user_switch"):
+                count = DB.query(f"SELECT value FROM plugin_meta WHERE key='candidate-outcome/v1/{old_hash}/{outcome}';")
+                assert int(count) >= 1, (outcome, count)
+            print("STALL_SWITCH_PERSISTED", kind, old_hash, flush=True)
 
 
 def movie():

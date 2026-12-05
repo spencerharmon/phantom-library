@@ -1,5 +1,7 @@
 using System;
 using System.Globalization;
+using System.Collections.Generic;
+using Jellyfin.Plugin.PhantomLibrary.Sources;
 using System.Linq;
 using System.Net.Http;
 using System.Text.Json.Serialization;
@@ -48,9 +50,18 @@ public sealed record PlayerStatsResponse
     [JsonPropertyName("source")][JsonIgnore(Condition = JsonIgnoreCondition.Never)] public PlayerSourceInfo? Source { get; init; }
     [JsonPropertyName("stream")][JsonIgnore(Condition = JsonIgnoreCondition.Never)] public PlayerStreamInfo? Stream { get; init; }
 
+    [JsonPropertyName("stalled")] public bool Stalled { get; init; }
+    [JsonPropertyName("mediaBitrateBitsPerSec")] public double? MediaBitrateBitsPerSec { get; init; }
+    [JsonPropertyName("suggestions")] public IReadOnlyList<PlaybackSourceSuggestion> Suggestions { get; init; } = Array.Empty<PlaybackSourceSuggestion>();
+
     /// <summary>Server-suggested poll cadence (clamped 2000–5000 ms client-side).</summary>
     [JsonPropertyName("pollIntervalMs")] public int PollIntervalMs { get; init; } = PlayerStatsService.DefaultPollIntervalMs;
 }
+
+public sealed record PlaybackSourceSuggestion(
+    [property: JsonPropertyName("title")] string? Title,
+    [property: JsonPropertyName("seeders")] int? Seeders,
+    [property: JsonPropertyName("sizeBytes")] long? SizeBytes);
 
 /// <summary>The plugin's own metadata about the source the item materialised from.</summary>
 public sealed record PlayerSourceInfo
@@ -133,7 +144,9 @@ public static class PlayerStatsStatus
 /// Cost per call (the overlay polls every 2–5 s per open player): one cached
 /// <see cref="ILibraryManager.GetItemById(Guid)"/>, ≤4 single-row indexed
 /// SQL reads, ≤1 gostream GET bounded by <see cref="GostreamStatsTimeout"/>.
-/// No writes, no TMDB/indexer calls, no catalogue scans.
+/// P14 recovery records one atomic counter on a new sustained stall and reads
+/// cached ranked suggestions while stalled. No indexer probes or catalogue scans;
+/// normal healthy polling remains read-only.
 /// </summary>
 public sealed class PlayerStatsService
 {
@@ -148,10 +161,13 @@ public sealed class PlayerStatsService
     private readonly IGostreamClient _gostream;
     private readonly ILogger<PlayerStatsService> _logger;
     private readonly Func<PluginConfiguration> _configProvider;
+    private readonly PhantomSourceManager? _sources;
+    private readonly PlaybackStallDetector _detector = new();
+    private readonly Func<DateTimeOffset> _now;
 
     /// <summary>Initializes a new instance of the <see cref="PlayerStatsService"/> class.</summary>
-    public PlayerStatsService(ILibraryManager libraryManager, PhantomDb db, IGostreamClient gostream, ILogger<PlayerStatsService> logger)
-        : this(libraryManager, db, gostream, logger, () => Plugin.Instance?.Configuration ?? new PluginConfiguration())
+    public PlayerStatsService(ILibraryManager libraryManager, PhantomDb db, IGostreamClient gostream, ILogger<PlayerStatsService> logger, PhantomSourceManager sources)
+        : this(libraryManager, db, gostream, logger, () => Plugin.Instance?.Configuration ?? new PluginConfiguration(), sources)
     {
     }
 
@@ -160,13 +176,17 @@ public sealed class PlayerStatsService
         PhantomDb db,
         IGostreamClient gostream,
         ILogger<PlayerStatsService> logger,
-        Func<PluginConfiguration> configProvider)
+        Func<PluginConfiguration> configProvider,
+        PhantomSourceManager? sources = null,
+        Func<DateTimeOffset>? now = null)
     {
         _libraryManager = libraryManager ?? throw new ArgumentNullException(nameof(libraryManager));
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _gostream = gostream ?? throw new ArgumentNullException(nameof(gostream));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _configProvider = configProvider ?? throw new ArgumentNullException(nameof(configProvider));
+        _sources = sources;
+        _now = now ?? (() => DateTimeOffset.UtcNow);
     }
 
     /// <summary>Resolves source metadata + live gostream stats for <paramref name="itemId"/>.</summary>
@@ -260,9 +280,12 @@ public sealed class PlayerStatsService
             return ident with { Status = PlayerStatsStatus.TorrentNotLoaded };
         }
 
-        return ident with
+        ident = ident with
         {
             Status = PlayerStatsStatus.Ok,
+            // The probed media bitrate, NOT torrent-size/runtime (season packs
+            // contain other files and would manufacture a false low-rate stall).
+            MediaBitrateBitsPerSec = item.TotalBitrate is > 0 ? item.TotalBitrate : null,
             Stream = new PlayerStreamInfo
             {
                 State = stats.StreamState,
@@ -279,6 +302,22 @@ public sealed class PlayerStatsService
                 StreamSampledAt = stats.StreamSampledAt,
             },
         };
+        var detection = _detector.Observe($"{playback.PlaySessionId}/{idText}/{hash}/{state.MaterialisedAt:O}",
+            ident, ident.MediaBitrateBitsPerSec, _configProvider(), _now());
+        if (detection.NewStall)
+            await _db.RecordCandidatePlaybackOutcomeAsync(hash, type, "stall", ct).ConfigureAwait(false);
+        if (detection.Stalled && _sources is not null)
+        {
+            var sources = await _sources.GetSourcesAsync(item.ExternalId, ct).ConfigureAwait(false);
+            ident = ident with
+            {
+                Suggestions = sources?.Candidates.Where(c => !c.IsCurrent && !c.IsRejected && NormaliseInfoHash(c.InfoHash) != hash)
+                    .OrderBy(c => c.Rank).Take(5).Select(c => new PlaybackSourceSuggestion(c.Title, c.Seeders, c.Size)).ToArray()
+                    ?? Array.Empty<PlaybackSourceSuggestion>(),
+            };
+        }
+
+        return ident with { Stalled = detection.Stalled };
     }
 
     /// <summary>The "no player is open on this session" payload.</summary>
@@ -303,7 +342,7 @@ public sealed class PlayerStatsService
     /// items and real library content are not phantom-materialised and carry no
     /// plugin-chosen source).
     /// </summary>
-    private static bool TryParsePlayable(BaseItem item, out ChannelItemId parsed)
+    internal static bool TryParsePlayable(BaseItem item, out ChannelItemId parsed)
     {
         parsed = null!;
         if (!ChannelIds.IsPhantom(item.ChannelId)

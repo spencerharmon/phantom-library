@@ -46,7 +46,7 @@ fatal() { printf '\033[31mFATAL: %s\033[0m\n' "$*" >&2; exit 2; }
 command -v python3 >/dev/null 2>&1 || { printf 'NOTE: python3 unavailable; skipping phantom-playback-outcome harness.\n'; exit 0; }
 
 PLAYBACK_FLOWS=(materialise_then_play play_already_materialised)
-CAUSES=(success availability_abstain no_candidate magnet_dead_stale gostream_register_fail gostream_cannot_fetch first_byte_timeout plugin_host_error)
+CAUSES=(success availability_abstain no_candidate magnet_dead_stale gostream_register_fail gostream_cannot_fetch first_byte_timeout plugin_host_error stall user_switch)
 
 head_ "A. engine exists, executable, syntax-clean"
 [[ -f "$ENGINE" ]] || fatal "measurement engine not found: $ENGINE"

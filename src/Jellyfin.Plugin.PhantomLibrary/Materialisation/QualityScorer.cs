@@ -137,6 +137,11 @@ public sealed class QualityScorer
         };
     }
 
+    /// <summary>Playback failures form a stable penalty tier ahead of the quality score.
+    /// A healthy candidate always precedes a repeatedly stalling one.</summary>
+    public static IReadOnlyList<T> ApplyPlaybackPenalties<T>(IEnumerable<T> ranked, Func<T, long> penalty)
+        => ranked.OrderBy(penalty).ToArray();
+
     public static int ScoreResolutionSeeders(IndexerCandidate c, string? resolutionFallbackOrder, int seederWeight, string? preferredResolution = null)
     {
         ArgumentNullException.ThrowIfNull(c);

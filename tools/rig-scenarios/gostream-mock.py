@@ -64,19 +64,23 @@ def stats_payload(info_hash: str, now: float | None = None) -> tuple[int, dict]:
         return 404, {"error": "torrent_not_found"}
     now = time.time() if now is None else now
     size = 10485760
+    # A rig-owned file drives sustained unhealthy stats without replacing the
+    # plugin endpoint or browser script. Only the named source stalls.
+    stall_file = Path(os.environ.get("JF_RIG_ROOT", "/var/tmp/jf-rig")) / "stall-hash"
+    stalled = stall_file.exists() and stall_file.read_text().strip() == h
     # Deterministic per-hash values so a scenario can assert exact proxying.
     seed = int(h[:6], 16)
     return 200, {
         "hash": h,
         "peers": 12 + seed % 5,
         "seeders": 7 + seed % 3,
-        "download_rate_bytes_per_sec": 1048576,
-        "bytes_completed": size,
+        "download_rate_bytes_per_sec": 0 if stalled else 1048576,
+        "bytes_completed": 4096 if stalled else size,
         "size": size,
         "read_offset": 4096,
         "buffered_ahead_bytes": size - 4096,
-        "buffered_ahead_seconds": None,
-        "stream_state": "streaming",
+        "buffered_ahead_seconds": 0 if stalled else None,
+        "stream_state": "stalled" if stalled else "streaming",
         "last_read_at": iso(now),
         "torrent_sampled_at": iso(now),
         "stream_sampled_at": iso(now),

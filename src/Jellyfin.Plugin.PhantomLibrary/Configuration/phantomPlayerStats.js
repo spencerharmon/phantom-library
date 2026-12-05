@@ -86,7 +86,11 @@
         lastResponse: null,
         probed: false,
         probeAgain: false,
-        requests: 0
+        requests: 0,
+        switching: null, // operation identity; NEVER tied to the stats polling generation
+        switchError: null,
+        playbackKey: null,
+        video: null
     };
 
     function warn() {
@@ -188,7 +192,9 @@
             '#' + ROOT_ID + ' .pps-label{color:#9ca3af;white-space:nowrap}' +
             '#' + ROOT_ID + ' .pps-value{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
             '#' + ROOT_ID + ' .pps-release{white-space:normal;word-break:break-all}' +
-            '#' + ROOT_ID + ' .pps-stalled{color:#f87171}';
+            '#' + ROOT_ID + ' .pps-stalled{color:#f87171}' +
+            '#' + ROOT_ID + ' .pps-recovery{grid-column:1 / -1;white-space:normal}' +
+            '#' + ROOT_ID + ' .pps-switch{min-height:44px;width:100%;cursor:pointer}';
         var style = document.createElement('style');
         style.id = CSS_ID;
         style.textContent = css;
@@ -242,6 +248,21 @@
             fields[FIELD_DEFS[i][0]] = value;
         }
 
+        var recovery = document.createElement('div');
+        recovery.className = 'pps-recovery';
+        fields.recovery = recovery;
+        var suggestions = document.createElement('div');
+        fields.suggestions = suggestions;
+        var switchButton = document.createElement('button');
+        switchButton.className = 'pps-switch';
+        switchButton.textContent = 'Switch source';
+        switchButton.setAttribute('type', 'button');
+        switchButton.addEventListener('click', switchSource);
+        fields.switchButton = switchButton;
+        recovery.appendChild(suggestions);
+        recovery.appendChild(switchButton);
+        recovery.style.display = 'none';
+        body.appendChild(recovery);
         root.appendChild(head);
         root.appendChild(body);
         root.style.display = 'none';
@@ -304,6 +325,83 @@
         stateEl.className = 'pps-value' + (stream.state === 'stalled' ? ' pps-stalled' : '');
         st.root.setAttribute('data-status', res.status || '');
         st.root.setAttribute('data-stream-state', stream.state || '');
+        st.fields.recovery.style.display = res.stalled || st.switchError ? '' : 'none';
+        st.fields.suggestions.textContent = st.switchError || (res.suggestions || []).map(function (c, i) {
+            return (i + 1) + '. ' + dash(c.title) + ' · ' + dash(c.seeders) + ' seeders · ' + dash(fmtBytes(c.sizeBytes));
+        }).join('\n') || 'No cached alternatives. Switch will search again.';
+        st.fields.switchButton.disabled = !!st.switching;
+    }
+
+    function invalidateSwitch() {
+        st.switching = null;
+        st.switchError = null;
+        if (st.fields) st.fields.switchButton.disabled = false;
+    }
+
+    function isCurrentSwitch(op) {
+        // Collapse/visibility only change polling. Closing, loading another
+        // media item (even in the same video element), or replacing the player
+        // retires the operation. Check the DOM too, before MutationObserver sync.
+        return st.switching === op && st.open && isPlayerOpen() && findPlayerVideo() === op.video;
+    }
+
+    function switchError(message) {
+        st.switchError = message;
+        st.fields.suggestions.textContent = message;
+        st.fields.recovery.style.display = '';
+    }
+
+    function observePlayback(res) {
+        var key = res.playing && res.isPhantom ? res.itemId + ':' + (res.playSessionId || '') : null;
+        if (st.playbackKey !== key) invalidateSwitch();
+        st.playbackKey = key;
+    }
+
+    function switchSource() {
+        var res = st.lastResponse;
+        var api = getApiClient();
+        if (st.switching || !shouldPoll() || !res || !res.stalled || !res.source || !res.source.infoHash || !api) return;
+        var video = findPlayerVideo();
+        var ticks = video && isFinite(video.currentTime) ? Math.round(video.currentTime * 10000000) : res.positionTicks;
+        if (ticks === null || ticks === undefined) return;
+        var wasPaused = video && video.paused;
+        var op = { video: video };
+        st.switching = op;
+        st.switchError = null;
+        st.fields.switchButton.disabled = true;
+        Promise.resolve().then(function () {
+            if (!isCurrentSwitch(op)) return;
+            if (video && video.pause) video.pause(); // freeze at the position captured on click
+            // Include synchronous ApiClient failures in the same recovery path.
+            return api.ajax({
+                type: 'POST', url: api.getUrl('Plugins/PhantomLibrary/PlayerStats/' + res.itemId + '/SwitchSource'),
+                contentType: 'application/json', dataType: 'json',
+                data: JSON.stringify({ expectedHash: res.source.infoHash, positionTicks: ticks })
+            });
+        }).then(function (next) {
+            if (!isCurrentSwitch(op)) return;
+            // Jellyfin's normal PlayNow command reopens PlaybackInfo (not the
+            // old media URL) and applies the captured position to the new source.
+            return api.ajax({ type: 'POST', url: api.getUrl('Sessions/' + encodeURIComponent(next.sessionId) + '/Playing', {
+                ItemIds: next.itemId, PlayCommand: 'PlayNow', StartPositionTicks: next.positionTicks
+            }) });
+        }).catch(function (err) {
+            if (!isCurrentSwitch(op)) return;
+            var message = err && err.status === 409 ? 'Source changed or switch in progress; refresh and retry.' : 'Source switch failed; retry when a source is available.';
+            switchError(message);
+            if (video && !wasPaused && video.play) {
+                return Promise.resolve().then(function () {
+                    if (isCurrentSwitch(op)) return video.play();
+                }).catch(function () {
+                    if (isCurrentSwitch(op)) switchError(message + ' Playback is paused; use Play to resume.');
+                });
+            }
+        }).finally(function () {
+            // An old completion must not unlock a newer item's pending switch.
+            if (st.switching !== op) return;
+            st.switching = null;
+            if (st.fields) st.fields.switchButton.disabled = false;
+        });
     }
 
     /* ---------- polling ---------- */
@@ -346,7 +444,7 @@
     function tick(gen) {
         if (gen !== st.generation || !st.polling) return;
         if (!shouldPoll()) { stopPolling(); return; }
-        if (st.inflight) { schedule(gen, DEFAULT_POLL_MS); return; }
+        if (st.inflight || st.switching) { schedule(gen, DEFAULT_POLL_MS); return; }
         var api = getApiClient();
         if (!api || typeof api.ajax !== 'function') {
             schedule(gen, DEFAULT_POLL_MS);
@@ -383,6 +481,7 @@
     }
 
     function handle(res) {
+        observePlayback(res);
         st.lastResponse = res;
         if (!res.playing) {
             st.notPlayingCount++;
@@ -417,9 +516,26 @@
 
     function hookVideo() {
         var v = findPlayerVideo();
+        if (v !== st.video) {
+            invalidateSwitch();
+            st.playbackKey = null;
+            st.lastResponse = null;
+            st.video = v;
+            stopPolling();
+        }
         if (!v || v.__phantomPlayerStatsHooked) return;
         v.__phantomPlayerStatsHooked = true;
-        var onMediaStart = function () {
+        var onMediaStart = function (event) {
+            if (v !== findPlayerVideo()) return;
+            if (event.type === 'loadstart') {
+                // loadstart, unlike playing (buffer recovery/unpause), is a
+                // playback boundary even while the tab or panel is hidden.
+                invalidateSwitch();
+                st.playbackKey = null;
+                st.lastResponse = null;
+                stopPolling();
+                hideOverlay();
+            }
             if (!st.open || pageHidden()) return;
             // A collapsed startup probe can race Sessions/Playing (or fail).
             // Retry ONLY on a bounded media lifecycle event, never a timer or
@@ -455,7 +571,7 @@
 
     function probeOnce() {
         var api = getApiClient();
-        if (!api || typeof api.ajax !== 'function' || st.inflight) return;
+        if (!api || typeof api.ajax !== 'function' || st.inflight || st.switching) return;
         var gen = st.generation;
         st.inflight = true;
         st.probed = true;
@@ -470,6 +586,7 @@
         Promise.resolve(request).then(function (res) {
             if (gen === st.generation && st.open && !pageHidden() && !st.probeAgain) {
                 res = res || {};
+                observePlayback(res);
                 st.lastResponse = res;
                 if (res.playing && res.isPhantom) render(res);
             }
@@ -501,6 +618,8 @@
             rearm();
         } else if (!open && st.open) {
             st.open = false;
+            invalidateSwitch();
+            st.playbackKey = null;
             stopPolling();
             hideOverlay();
         }
