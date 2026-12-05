@@ -22,7 +22,7 @@ using Xunit;
 
 namespace Jellyfin.Plugin.PhantomLibrary.Tests;
 
-public sealed class PhantomLibrarySourceControllerTests : IDisposable
+public sealed partial class PhantomLibrarySourceControllerTests : IDisposable
 {
     private readonly string _dbPath;
     private readonly string _fuseRoot;
@@ -155,7 +155,8 @@ public sealed class PhantomLibrarySourceControllerTests : IDisposable
         Mock<IGostreamClient>? gostreamMock = null,
         Action<Mock<IGostreamClient>>? gostreamSetup = null,
         PluginConfiguration? cfg = null,
-        IFavouriteRecommendationIngestor? recommendationIngestor = null)
+        IFavouriteRecommendationIngestor? recommendationIngestor = null,
+        Action<PhantomSourceManager>? captureSource = null)
     {
         cfg ??= new PluginConfiguration
         {
@@ -218,6 +219,7 @@ public sealed class PhantomLibrarySourceControllerTests : IDisposable
             refresh.Object,
             state,
             () => cfg);
+        captureSource?.Invoke(sourceManager);
 
         var queue = new Mock<IMaterialisationQueue>(MockBehavior.Loose);
         var paths = new Mock<IApplicationPaths>(MockBehavior.Loose);

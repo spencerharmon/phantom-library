@@ -331,6 +331,8 @@ def scenario(kind, root, server, candidate, backend, base_env, suite="playback",
             "PhantomBadgeVisibility": "AlwaysShow", "SourcePickerPreset": "gostream-default",
             "PhantomStubRoot": str(root / "phantom"), "GostreamMoviesRoot": str(root / "gostream/movies"),
             "GostreamShowsRoot": str(root / "gostream/tv"), "SuggestionsCatalogueMaxItems": "10"}
+        if env.get("PHANTOM_P14_SWITCH") == "1":
+            values["PlaybackStallWindowSeconds"] = "2"
         if suite == "stale-candidate":
             oracle_port = port()
             env["PHANTOM_RIG_ORACLE_PORT"] = str(oracle_port)

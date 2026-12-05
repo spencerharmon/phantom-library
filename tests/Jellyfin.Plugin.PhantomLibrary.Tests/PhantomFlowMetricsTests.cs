@@ -285,10 +285,10 @@ public sealed class PhantomFlowMetricsTests
             await Metrics.DefaultRegistry.CollectAndExportAsTextAsync(stream);
             var samples = Encoding.UTF8.GetString(stream.ToArray()).Split('\n')
                 .Where(line => line.StartsWith("phantom_playback_outcome_total{", StringComparison.Ordinal)).ToArray();
-            Assert.Equal(32, samples.Length);
+            Assert.Equal(40, samples.Length);
             if (snapshot != null)
             {
-                Assert.Equal(32, snapshot.Values.Count);
+                Assert.Equal(40, snapshot.Values.Count);
             }
 
             foreach (var flow in PhantomFlowMetrics.PlaybackFlows)
@@ -676,7 +676,7 @@ public sealed class PhantomFlowMetricsTests
     }
 
     [Fact]
-    public void PlaybackOutcomeCauseConstants_AreEightDistinct()
+    public void PlaybackOutcomeCauseConstants_AreTenDistinct()
     {
         var causes = new[]
         {
@@ -688,9 +688,11 @@ public sealed class PhantomFlowMetricsTests
             PhantomFlowMetrics.CauseGostreamCannotFetch,
             PhantomFlowMetrics.CauseFirstByteTimeout,
             PhantomFlowMetrics.CausePluginHostError,
+            PhantomFlowMetrics.CauseStall,
+            PhantomFlowMetrics.CauseUserSwitch,
         };
 
-        Assert.Equal(8, causes.Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(10, causes.Distinct(StringComparer.Ordinal).Count());
     }
 
     [Fact]

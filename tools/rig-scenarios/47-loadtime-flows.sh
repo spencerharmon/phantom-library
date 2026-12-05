@@ -443,7 +443,7 @@ fixture_at() {
 # now dual-emits (OTLP + prometheus-net) from the live plugin.
 PLAYBACK_FLOWS=(materialise_then_play play_already_materialised)
 PLAYBACK_CAUSES=(success availability_abstain no_candidate magnet_dead_stale \
-    gostream_register_fail gostream_cannot_fetch first_byte_timeout plugin_host_error)
+    gostream_register_fail gostream_cannot_fetch first_byte_timeout plugin_host_error stall user_switch)
 _outcome_records=""
 _outcome_metric_names=""
 # emit_playback_outcome <flow> <item_type> <cause> [metric_name]

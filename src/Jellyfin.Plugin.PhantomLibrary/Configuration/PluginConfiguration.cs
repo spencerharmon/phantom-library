@@ -15,6 +15,12 @@ namespace Jellyfin.Plugin.PhantomLibrary.Configuration;
 /// </remarks>
 public class PluginConfiguration : BasePluginConfiguration
 {
+    /// <summary>Sustained unhealthy stats window before offering source recovery (2–120s).</summary>
+    public int PlaybackStallWindowSeconds { get; set; } = 12;
+
+    /// <summary>Buffered-ahead threshold for an underrun (0–30s).</summary>
+    public double PlaybackStallBufferSeconds { get; set; } = 1;
+
     private int _sourceValidationParallelism;
     private int _sourceValidationWindowSize;
     private int _sourceValidationTimeoutSeconds;

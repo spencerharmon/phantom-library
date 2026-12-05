@@ -963,7 +963,8 @@ public sealed class Materialiser : IMaterialiser
         IReadOnlyList<CandidateAddRequest> Result,
         int BestRank,
         int Attempted,
-        bool SawTransient)
+        bool SawTransient,
+        long BestPlaybackPenalty = 0)
     {
         public static ValidatedCandidateSet Empty { get; } = new(Array.Empty<CandidateAddRequest>(), int.MaxValue, 0, false);
     }
@@ -985,10 +986,19 @@ public sealed class Materialiser : IMaterialiser
             return ValidatedCandidateSet.Empty;
         }
 
-        var groups = candidates
+        // Keep the original ranks comparable across cached/fresh validation
+        // sets; apply the same penalty tier to windows, winners and set choice.
+        var penalties = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        foreach (var candidate in candidates)
+        {
+            if (!penalties.ContainsKey(candidate.Magnet.InfoHash))
+                penalties[candidate.Magnet.InfoHash] = await _db.GetCandidatePlaybackPenaltyAsync(candidate.Magnet.InfoHash, outerCt).ConfigureAwait(false);
+        }
+
+        var ranked = QualityScorer.ApplyPlaybackPenalties(
+            candidates.OrderBy(c => c.Rank).ThenByDescending(c => c.Magnet.Seeders), c => penalties[c.Magnet.InfoHash]);
+        var groups = ranked
             .OrderBy(c => ValidationGroup(c, type, season, episode))
-            .ThenBy(c => c.Rank)
-            .ThenByDescending(c => c.Magnet.Seeders)
             .GroupBy(c => ValidationGroup(c, type, season, episode))
             .OrderBy(g => g.Key);
 
@@ -1034,7 +1044,8 @@ public sealed class Materialiser : IMaterialiser
                 sawTransient |= validations.Any(v => string.Equals(v.Result.Status, "transient", StringComparison.OrdinalIgnoreCase));
                 var winner = validations
                     .Where(v => string.Equals(v.Result.Status, "valid", StringComparison.OrdinalIgnoreCase))
-                    .OrderBy(v => v.Candidate.Rank)
+                    .OrderBy(v => penalties[v.Candidate.Magnet.InfoHash])
+                    .ThenBy(v => v.Candidate.Rank)
                     .FirstOrDefault();
                 if (winner is not null)
                 {
@@ -1061,7 +1072,7 @@ public sealed class Materialiser : IMaterialiser
                             };
                         })
                         .ToArray();
-                    return new ValidatedCandidateSet(result, winner.Candidate.Rank, attempted, sawTransient);
+                    return new ValidatedCandidateSet(result, winner.Candidate.Rank, attempted, sawTransient, penalties[winner.Candidate.Magnet.InfoHash]);
                 }
             }
         }
@@ -1094,6 +1105,8 @@ public sealed class Materialiser : IMaterialiser
             return initial;
         }
 
+        if (fresh.BestPlaybackPenalty != initial.BestPlaybackPenalty)
+            return fresh.BestPlaybackPenalty < initial.BestPlaybackPenalty ? fresh : initial;
         return fresh.BestRank <= initial.BestRank ? fresh : initial;
     }
 

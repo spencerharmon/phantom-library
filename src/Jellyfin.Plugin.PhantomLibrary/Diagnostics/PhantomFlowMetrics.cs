@@ -97,12 +97,15 @@ internal static class PhantomFlowMetrics
     /// <summary>Cause: catch-all for any other plugin-host-path exception.</summary>
     public const string CausePluginHostError = "plugin_host_error";
 
+    public const string CauseStall = "stall";
+    public const string CauseUserSwitch = "user_switch";
+
     private static readonly Meter Meter = new(MeterName, "1.0.0");
 
     private static readonly Counter<long> PlaybackOutcomes = Meter.CreateCounter<long>(
         "phantom_playback_outcome_total",
         unit: "{attempt}",
-        description: "Definitive per-attempt phantom playback outcome, split by flow/item_type/cause.");
+        description: "Phantom playback outcomes (attempt completions and recovery events), split by flow/item_type/cause.");
 
     // Pull-based prometheus-net mirror of the OTLP counter above (playback-
     // outcome-real-cause-dual-emit-001). Same metric name and {flow,item_type,
@@ -112,7 +115,7 @@ internal static class PhantomFlowMetrics
     // series too, with no OTLP/exporter/observe.spencerharmon.com change.
     private static readonly Counter PlaybackOutcomesPrometheus = Metrics.CreateCounter(
         "phantom_playback_outcome_total",
-        "Definitive per-attempt phantom playback outcome, split by flow/item_type/cause.",
+        "Phantom playback outcomes (attempt completions and recovery events), split by flow/item_type/cause.",
         new CounterConfiguration { LabelNames = new[] { "flow", "item_type", "cause" } });
 
     /// <summary>Instrument name of the loaded-build information gauge.</summary>
@@ -192,8 +195,9 @@ internal static class PhantomFlowMetrics
     }
 
     /// <summary>
-    /// Records ONE definitive playback-attempt outcome on the <c>phantom_playback_outcome_total</c>
-    /// counter. Every playback attempt calls this exactly once with either
+    /// Records an outcome on the <c>phantom_playback_outcome_total</c> counter.
+    /// Sustained stall and user-switch events are additional recovery outcomes;
+    /// attempt completion callers still call this exactly once with either
     /// <see cref="CauseSuccess"/> or a single failure cause, tagged by
     /// <paramref name="flow"/> (materialise_then_play vs play_already_materialised) and
     /// <paramref name="itemType"/> (movie vs episode — parity is mandatory: every call site
@@ -237,6 +241,8 @@ internal static class PhantomFlowMetrics
         CauseGostreamCannotFetch,
         CauseFirstByteTimeout,
         CausePluginHostError,
+        CauseStall,
+        CauseUserSwitch,
     };
 
     /// <summary>

@@ -158,7 +158,7 @@ function boot({ responder, clock, dom = makeDom(), apiClient = null, loadBadges 
     win.setInterval = () => 0;
     win.clearInterval = () => {};
     win.ApiClient = apiClient || {
-        getUrl: (p) => 'http://127.0.0.1:18096/' + p,
+        getUrl: (p, q) => 'http://127.0.0.1:18096/' + p + (q ? '?' + new URLSearchParams(q) : ''),
         ajax: (opts) => {
             calls.push({ ...opts, at: clock.now() });
             return Promise.resolve().then(() => responder(opts, calls.length));
@@ -527,8 +527,62 @@ async function offline() {
 /* ------------------------------------------------------------------ main */
 // Live testing lives ONLY in browser/player-stats.mjs (real installed web +
 // Chromium), never in this simulated-DOM harness.
-if (process.argv.length > 2) throw new Error('No live/skip mode; run scenario 52 for real browser playback');
+if (process.argv.slice(2).some(a => a !== '--stall-switch')) throw new Error('No live/skip mode; run scenario 52 for real browser playback');
 await offline();
+if (process.argv.includes('--stall-switch')) {
+    for (const response of [movieOk, episodeOk]) {
+        for (const mode of ['success', 'conflict', 'closed']) {
+            await test(`${response().type} stall suggestions and switch (${mode})`, async () => {
+                const clock = virtualClock();
+                const stats = response({ stalled: true, suggestions: [
+                    { title: '<img src=x>best', seeders: 200, sizeBytes: 1073741824 },
+                    { title: 'second', seeders: 10, sizeBytes: 2147483648 }
+                ] });
+                let complete;
+                const pending = new Promise(r => { complete = r; });
+                const h = boot({ clock, dom: makeDom({ width: response().type === 'episode' ? 390 : 1440 }), responder: opts => {
+                    if (opts.type === 'GET') return stats;
+                    if (opts.url.includes('SwitchSource')) {
+                        if (mode === 'conflict') throw { status: 409 };
+                        return pending;
+                    }
+                    return {};
+                } });
+                const video = h.openPlayer();
+                let paused = 0;
+                video.currentTime = 45.5;
+                video.pause = () => { paused++; };
+                video.play = () => Promise.resolve();
+                await flush();
+                const recovery = [...h.root().walk()].find(n => n.className === 'pps-recovery');
+                const button = [...h.root().walk()].find(n => n.className === 'pps-switch');
+                assert(recovery.textContent.indexOf('200 seeders') < recovery.textContent.indexOf('10 seeders'), 'ranked seeders/size shown');
+                assert(recovery.textContent.includes('1.0 GB'), 'candidate size');
+                eq(h.doc.getElementsByTagName('img').length, 0, 'suggestion XSS escaped');
+                button.dispatch('click');
+                button.dispatch('click');
+                await flush();
+                eq(h.calls.filter(c => c.url.includes('SwitchSource')).length, 1, 'one switch for double click');
+                const request = JSON.parse(h.calls.find(c => c.url.includes('SwitchSource')).data);
+                eq(request.positionTicks, 455000000, 'current browser position captured');
+                eq(request.expectedHash, stats.source.infoHash, 'witness hash sent');
+                eq(paused, 1, 'old playback frozen at click');
+                if (mode === 'closed') h.closePlayer();
+                complete({ sessionId: 'own-device', itemId: stats.itemId, positionTicks: 455000000 });
+                await flush();
+                const plays = h.calls.filter(c => c.url.includes('Sessions/'));
+                eq(plays.length, mode === 'success' ? 1 : 0, 'no resume after conflict/close');
+                if (mode === 'success') {
+                    const query = new URL(plays[0].url).searchParams;
+                    eq(query.get('StartPositionTicks'), '455000000', 'same position passed to Jellyfin PlayNow');
+                    eq(query.get('ItemIds'), stats.itemId, 'same item reopened via PlaybackInfo');
+                    eq(query.get('PlayCommand'), 'PlayNow', 'normal Jellyfin playback command');
+                }
+                if (mode === 'conflict') assert(recovery.textContent.includes('in progress'), '409 visible');
+            });
+        }
+    }
+}
 const failed = results.filter((r) => !r[0]).length;
 console.log(`\n${results.length - failed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

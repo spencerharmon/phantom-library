@@ -86,7 +86,8 @@
         lastResponse: null,
         probed: false,
         probeAgain: false,
-        requests: 0
+        requests: 0,
+        switching: false
     };
 
     function warn() {
@@ -188,7 +189,9 @@
             '#' + ROOT_ID + ' .pps-label{color:#9ca3af;white-space:nowrap}' +
             '#' + ROOT_ID + ' .pps-value{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
             '#' + ROOT_ID + ' .pps-release{white-space:normal;word-break:break-all}' +
-            '#' + ROOT_ID + ' .pps-stalled{color:#f87171}';
+            '#' + ROOT_ID + ' .pps-stalled{color:#f87171}' +
+            '#' + ROOT_ID + ' .pps-recovery{grid-column:1 / -1;white-space:normal}' +
+            '#' + ROOT_ID + ' .pps-switch{min-height:44px;width:100%;cursor:pointer}';
         var style = document.createElement('style');
         style.id = CSS_ID;
         style.textContent = css;
@@ -242,6 +245,21 @@
             fields[FIELD_DEFS[i][0]] = value;
         }
 
+        var recovery = document.createElement('div');
+        recovery.className = 'pps-recovery';
+        fields.recovery = recovery;
+        var suggestions = document.createElement('div');
+        fields.suggestions = suggestions;
+        var switchButton = document.createElement('button');
+        switchButton.className = 'pps-switch';
+        switchButton.textContent = 'Switch source';
+        switchButton.setAttribute('type', 'button');
+        switchButton.addEventListener('click', switchSource);
+        fields.switchButton = switchButton;
+        recovery.appendChild(suggestions);
+        recovery.appendChild(switchButton);
+        recovery.style.display = 'none';
+        body.appendChild(recovery);
         root.appendChild(head);
         root.appendChild(body);
         root.style.display = 'none';
@@ -304,6 +322,44 @@
         stateEl.className = 'pps-value' + (stream.state === 'stalled' ? ' pps-stalled' : '');
         st.root.setAttribute('data-status', res.status || '');
         st.root.setAttribute('data-stream-state', stream.state || '');
+        st.fields.recovery.style.display = res.stalled ? '' : 'none';
+        st.fields.suggestions.textContent = (res.suggestions || []).map(function (c, i) {
+            return (i + 1) + '. ' + dash(c.title) + ' · ' + dash(c.seeders) + ' seeders · ' + dash(fmtBytes(c.sizeBytes));
+        }).join('\n') || 'No cached alternatives. Switch will search again.';
+        st.fields.switchButton.disabled = st.switching;
+    }
+
+    function switchSource() {
+        var res = st.lastResponse;
+        var api = getApiClient();
+        if (st.switching || !shouldPoll() || !res || !res.stalled || !res.source || !res.source.infoHash || !api) return;
+        var video = findPlayerVideo();
+        var ticks = video && isFinite(video.currentTime) ? Math.round(video.currentTime * 10000000) : res.positionTicks;
+        if (ticks === null || ticks === undefined) return;
+        var gen = st.generation;
+        var wasPaused = video && video.paused;
+        st.switching = true;
+        st.fields.switchButton.disabled = true;
+        if (video && video.pause) video.pause(); // freeze at the position captured on click
+        Promise.resolve(api.ajax({
+            type: 'POST', url: api.getUrl('Plugins/PhantomLibrary/PlayerStats/' + res.itemId + '/SwitchSource'),
+            contentType: 'application/json', dataType: 'json',
+            data: JSON.stringify({ expectedHash: res.source.infoHash, positionTicks: ticks })
+        })).then(function (next) {
+            if (gen !== st.generation || !st.open || !st.lastResponse || st.lastResponse.itemId !== res.itemId) return;
+            // Jellyfin's normal PlayNow command reopens PlaybackInfo (not the
+            // old media URL) and applies the captured position to the new source.
+            return api.ajax({ type: 'POST', url: api.getUrl('Sessions/' + encodeURIComponent(next.sessionId) + '/Playing', {
+                ItemIds: next.itemId, PlayCommand: 'PlayNow', StartPositionTicks: next.positionTicks
+            }) });
+        }).catch(function (err) {
+            if (gen !== st.generation || !st.open) return;
+            st.fields.suggestions.textContent = err && err.status === 409 ? 'Source changed or switch in progress; refresh and retry.' : 'Source switch failed; retry when a source is available.';
+            if (video && !wasPaused && video.play) Promise.resolve(video.play()).catch(function () {});
+        }).finally(function () {
+            st.switching = false;
+            if (st.fields) st.fields.switchButton.disabled = false;
+        });
     }
 
     /* ---------- polling ---------- */
@@ -346,7 +402,7 @@
     function tick(gen) {
         if (gen !== st.generation || !st.polling) return;
         if (!shouldPoll()) { stopPolling(); return; }
-        if (st.inflight) { schedule(gen, DEFAULT_POLL_MS); return; }
+        if (st.inflight || st.switching) { schedule(gen, DEFAULT_POLL_MS); return; }
         var api = getApiClient();
         if (!api || typeof api.ajax !== 'function') {
             schedule(gen, DEFAULT_POLL_MS);

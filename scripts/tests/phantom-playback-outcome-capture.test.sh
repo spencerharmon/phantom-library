@@ -29,7 +29,7 @@ QUERIES = {"instant": METRIC, "window": f"max_over_time({METRIC}[30d])",
 FLOWS = ("materialise_then_play", "play_already_materialised")
 ITEMS = ("movie", "episode")
 CAUSES = ("success", "availability_abstain", "no_candidate", "magnet_dead_stale",
-          "gostream_register_fail", "gostream_cannot_fetch", "first_byte_timeout", "plugin_host_error")
+          "gostream_register_fail", "gostream_cannot_fetch", "first_byte_timeout", "plugin_host_error", "stall", "user_switch")
 SERVING = {"instance": "serving.example.com", "job": "playback", "replica": "one"}
 PEER = dict(SERVING, replica="two")
 ENV = dict(os.environ, NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
@@ -306,10 +306,10 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(snapshot(previous), old, "invalid capture changed prior evidence")
         return result
 
-    def test_all_32_tuples_full_identity_and_no_invented_attribution(self):
+    def test_all_40_tuples_full_identity_and_no_invented_attribution(self):
         bundle, result = self.capture(fixture(rows() + rows(PEER, count=100)),
                                       inventory((SERVING, "serving"), (PEER, "serving")))
-        self.assertEqual(result.stdout.count(b"coverage=32/32"), 2)
+        self.assertEqual(result.stdout.count(b"coverage=40/40"), 2)
         for temperature, item in itertools.product(("cold", "warm"), ITEMS):
             self.assertEqual(result.stdout.count(f"  slice[{temperature}-{item}]".encode()), 2)
         self.assertEqual(result.stdout.count(b"cumulative attribution=unattributed"), 2)
@@ -322,7 +322,7 @@ class CaptureTests(unittest.TestCase):
             with self.subTest(inactive_instrumented=bool(current)):
                 bundle, result = self.capture(fixture(current, []),
                     inventory((SERVING, "serving"), (PEER, "inactive")), code=2)
-                self.assertIn(b"role=serving status=UNINSTRUMENTED coverage=0/32", result.stdout)
+                self.assertIn(b"role=serving status=UNINSTRUMENTED coverage=0/40", result.stdout)
                 self.assertEqual(len(json.loads((bundle / "roles.json").read_bytes())), 2)
 
     def test_unhealthy_coverage_is_published_and_replayed(self):

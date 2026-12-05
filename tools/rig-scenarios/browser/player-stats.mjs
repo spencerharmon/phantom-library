@@ -71,6 +71,36 @@ try {
     assert.equal(assets[0].body, local, 'served asset must be this build');
     assert.ok(streams.some(x => x.status === 200 || x.status === 206), JSON.stringify(streams));
     if (kind === 'episode') assert.match(await page.locator('#phantom-player-stats').getAttribute('class'), /mobile/);
+    let recovery = null;
+    if (process.env.PHANTOM_P14_SWITCH === '1') {
+        writeFileSync(process.env.JF_RIG_ROOT + '/stall-hash', hash);
+        await page.waitForFunction(() => {
+            const panel = document.querySelector('.pps-recovery');
+            return panel && panel.style.display !== 'none' && panel.textContent.includes('80 seeders');
+        }, null, { timeout: 30000 });
+        const position = await page.locator('video.htmlvideoplayer').evaluate(v => v.currentTime);
+        const [switched] = await Promise.all([
+            page.waitForResponse(r => r.url().includes('/SwitchSource'), { timeout: 60000 }),
+            page.locator('.pps-switch').click()
+        ]);
+        assert.equal(switched.status(), 200, await switched.text());
+        const resume = await switched.json();
+        assert.ok(Math.abs(resume.positionTicks / 10000000 - position) < 2, JSON.stringify(resume));
+        await page.waitForFunction(() => {
+            const v = document.querySelector('video.htmlvideoplayer');
+            return v && !v.paused && v.readyState >= 2;
+        }, null, { timeout: 60000 });
+        await page.waitForFunction(t => document.querySelector('video.htmlvideoplayer').currentTime > t + 1,
+            resume.positionTicks / 10000000, { timeout: 30000 });
+        // Polls must resolve the NEW source, not just a stale player URL that
+        // happens to keep decoding a buffered old file.
+        for (let i = 0; i < 15 && !stats.some(s => s.body.source?.infoHash === '4'.repeat(40)); i++) await page.waitForTimeout(1000);
+        assert.ok(stats.some(s => s.body.source?.infoHash === '4'.repeat(40)), JSON.stringify(stats));
+        const resumedAt = await page.locator('video.htmlvideoplayer').evaluate(v => v.currentTime);
+        assert.ok(resumedAt >= position && resumedAt < position + 25, `${position} -> ${resumedAt}`);
+        recovery = { hash, nextHash: '4'.repeat(40), position, resume, resumedAt };
+        console.log('STALL_SWITCH_BROWSER_OK', JSON.stringify(recovery));
+    }
     await page.screenshot({ path: out + '/overlay-' + kind + '.png' });
     // Browser Back closes Jellyfin's actual player and must report Stopped;
     // no direct Sessions mutation or fake DOM removal can satisfy this assertion.
@@ -86,7 +116,7 @@ try {
     const state = await page.evaluate(() => window.__phantomPlayerStats.state());
     assert.equal(state.timerArmed, false);
     assert.equal(state.visible, false);
-    const receipt = { kind, result: 'passed', okPolls: ok.length, streams, afterStopPolls: statsRequests.length-count,
+    const receipt = { kind, result: 'passed', recovery, okPolls: ok.length, streams, afterStopPolls: statsRequests.length-count,
         overlaySha256: createHash('sha256').update(assets[0].body).digest('hex'), state };
     writeFileSync(out + '/browser-' + kind + '.json', JSON.stringify(receipt, null, 2));
     console.log('PLAYER_STATS_BROWSER_OK', JSON.stringify(receipt));
