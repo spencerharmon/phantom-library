@@ -24,6 +24,7 @@ public class PluginConfiguration : BasePluginConfiguration
     private int _sourceValidationLeaseMinutes;
     private int _deadSwarmBrowsePruneThreshold;
     private int _swarmHealthIntervalSeconds;
+    private int _catalogueMassRemovalThreshold;
     private int _swarmHealthBatchSize;
     private int _swarmHealthRecheckHours;
     private int _swarmHealthRankWindowDays;
@@ -149,6 +150,7 @@ public class PluginConfiguration : BasePluginConfiguration
         SourceValidationTransientRetryMinutes = 30;
         DeadSwarmBrowsePruneThreshold = 2;
         SwarmHealthServiceUrl = string.Empty;
+        CatalogueMassRemovalThreshold = 100;
         SwarmHealthIntervalSeconds = 60;
         SwarmHealthBatchSize = 128;
         SwarmHealthRecheckHours = 24;
@@ -821,6 +823,16 @@ public class PluginConfiguration : BasePluginConfiguration
     /// Peers ranking entirely (no requests, no BaseItem writes).
     /// </summary>
     public string SwarmHealthServiceUrl { get; set; }
+
+    /// <summary>
+    /// Phantom items removed by Jellyfin within one minute that count as a catalogue mass removal
+    /// (logged as an ERROR and counted in phantom_catalogue_mass_removals_total).
+    /// </summary>
+    public int CatalogueMassRemovalThreshold
+    {
+        get => _catalogueMassRemovalThreshold;
+        set => _catalogueMassRemovalThreshold = Math.Clamp(value, 1, 1_000_000);
+    }
 
     /// <summary>Seconds between swarm-health measurement ticks.</summary>
     public int SwarmHealthIntervalSeconds

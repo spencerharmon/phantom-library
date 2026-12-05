@@ -6,6 +6,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Catalogue-loss observability. Every Phantom channel item Jellyfin removes is
+  counted (`phantom_catalogue_items_removed_total{type}`); when removals in a
+  minute reach `CatalogueMassRemovalThreshold` (default 100) an ERROR names the
+  burst size, per-type breakdown and sample titles, and another ERROR reports
+  when it ends (`phantom_catalogue_mass_removals_total`). Item/playback API
+  requests that return 404 are logged — an ERROR naming the item when it is a
+  Phantom item Jellyfin removed in the last 24h, otherwise a WARNING — and
+  counted in `phantom_missing_item_requests_total{route,cause}`. Previously the
+  2026-12-05 mass deletion left only INFO "Removing item" lines and the user's
+  failed page/playback left nothing at all.
+
 ### Fixed
 - Home loads no longer wipe the phantom catalogue. Both channels were marked
   `ISupportsLatestMedia`, so every Home load ran core's latest refresh, which

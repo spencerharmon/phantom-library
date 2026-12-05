@@ -146,6 +146,13 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
         });
         serviceCollection.AddHostedService<SwarmHealthWorker>();
 
+        // Catalogue-loss observability (2026-12-05): count/log Phantom items Jellyfin removes
+        // (ERROR on a mass removal) and log 404s for item/playback requests, naming the Phantom
+        // item when it was one Jellyfin removed recently.
+        serviceCollection.AddSingleton<Diagnostics.PhantomRemovalLedger>();
+        serviceCollection.AddHostedService<Diagnostics.CatalogueRemovalMonitor>();
+        serviceCollection.AddTransient<Microsoft.AspNetCore.Hosting.IStartupFilter, Diagnostics.MissingItemRequestLoggerStartupFilter>();
+
         // SeriesAutopilot (stage-2.1 stub; rewritten in Stage 5.2).
         serviceCollection.AddSingleton<SeriesAutopilot>();
         serviceCollection.AddSingleton<ISeriesAutopilot>(sp => sp.GetRequiredService<SeriesAutopilot>());
