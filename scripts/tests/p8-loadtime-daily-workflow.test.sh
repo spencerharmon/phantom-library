@@ -939,7 +939,7 @@ done
 head_ "retained evidence: real LIVE engine through the daily wrapper"
 unset TMPDIR
 if python3 - "$REPO_ROOT" "$TEST_TMP/retained" <<'PY'
-import json, math, os, pathlib, re, shutil, statistics, subprocess, sys, time
+import json, math, os, pathlib, re, shlex, shutil, statistics, subprocess, sys, time
 
 source, tmp = map(pathlib.Path, sys.argv[1:])
 tmp.mkdir()
@@ -1799,27 +1799,32 @@ for a in "$@"; do
 done
 exec {real_curl} "${{args[@]}}"
 ''')
-(browse_bin / 'node').write_text(f'''#!/usr/bin/env python3
-import json, os, pathlib, sys, time
-counter = pathlib.Path({str(browse_dir / 'dom-count')!r})
-n = int(counter.read_text()) if counter.exists() else 0
-counter.write_text(str(n + 1))
-with open({str(browse_dir / 'dom-args')!r}, 'a') as fh:
-    fh.write(' '.join(sys.argv[2:]) + '\\n')
-delays = json.loads(pathlib.Path({str(browse_dir / 'dom-delays')!r}).read_text())
-time.sleep(delays[n] if n < len(delays) else 0)
-os.execv({real_node!r}, [{real_node!r}] + sys.argv[1:])
+# Fixture shims are /bin/sh, NOT Python: every engine python3 launch (budget,
+# elapsed, parse, accounting) and every DOM launch passes through them, so a
+# Python shim started a SECOND interpreter inside measured intervals/residual
+# (~25ms each, far more on a loaded host). The sh shims record the same facts.
+# dom-delays holds one delay per line, in DOM invocation order.
+(browse_bin / 'node').write_text(f'''#!/bin/sh
+n=0
+[ -f {shlex.quote(str(browse_dir / 'dom-count'))} ] && read -r n < {shlex.quote(str(browse_dir / 'dom-count'))}
+n=$((n + 1))
+printf '%s\\n' "$n" > {shlex.quote(str(browse_dir / 'dom-count'))}
+script=$1; shift
+printf '%s\\n' "$*" >> {shlex.quote(str(browse_dir / 'dom-args'))}
+delay=$(sed -n "${{n}}p" {shlex.quote(str(browse_dir / 'dom-delays'))})
+case "$delay" in ''|0|0.0) ;; *) sleep "$delay" ;; esac
+exec {shlex.quote(real_node)} "$script" "$@"
 ''')
 # Parse-count probe (ttfb-loadtime-page-parse-residual): a python3 shim that
 # records every interpreter launch handed a downloaded page file, so the
 # test proves O(1) parses per fetched page (it was 3/page before).
-(browse_bin / 'python3').write_text(f'''#!{sys.executable}
-import os, sys
-pages = [a for a in sys.argv[1:] if os.path.basename(a).startswith('page.')]
-if pages:
-    with open({str(browse_dir / 'page-parses')!r}, 'a') as fh:
-        fh.write(' '.join(pages) + '\\n')
-os.execv({sys.executable!r}, [{sys.executable!r}] + sys.argv[1:])
+(browse_bin / 'python3').write_text(f'''#!/bin/sh
+pages=
+for a in "$@"; do
+    case "${{a##*/}}" in page.*) pages="${{pages:+$pages }}$a" ;; esac
+done
+[ -z "$pages" ] || printf '%s\\n' "$pages" >> {shlex.quote(str(browse_dir / 'page-parses'))}
+exec {shlex.quote(sys.executable)} "$@"
 ''')
 for path in browse_bin.iterdir():
     path.chmod(0o755)
@@ -1830,10 +1835,16 @@ for path in browse_bin.iterdir():
 # actual date invocation / Python wall-clock read with the engine PID, caller
 # PID and subshell depth; GNU calls delegate unchanged to the real tools.
 # No source extraction, helper-only loop, fake timestamps or speed threshold.
+# Keep the instrumentation out of measured intervals: the engine unsets
+# BASH_ENV so its own bash children (curl shim, emitter) never re-source this
+# file, and the trace is ONE append fd opened before timing, inherited by
+# every $(...) child (a builtin printf per read, no per-read open/close).
 clock_env = browse_dir / 'clock-env.sh'
 clock_env.write_text(r'''case "$0" in */47-loadtime-flows.sh)
+    unset BASH_ENV
+    exec {CLOCK_TRACE_FD}>>"$CLOCK_TRACE"
     date() {
-        printf 'date\t%s\t%s\t%s\t%s\t%s\n' "$$" "$BASHPID" "$BASH_SUBSHELL" "${FUNCNAME[1]:-main}" "$*" >> "$CLOCK_TRACE"
+        printf 'date\t%s\t%s\t%s\t%s\t%s\n' "$$" "$BASHPID" "$BASH_SUBSHELL" "${FUNCNAME[1]:-main}" "$*" >&"$CLOCK_TRACE_FD"
         case "$CLOCK_MODE:$1" in
             unsupported:+%N) printf 'N\n'; return ;;
             unsupported:+%s.%N) command date +%s.N; return ;;
@@ -1847,7 +1858,7 @@ clock_env.write_text(r'''case "$0" in */47-loadtime-flows.sh)
     }
     python3() {
         if [ "${FUNCNAME[1]:-}" = now_s ]; then
-            printf 'python\t%s\t%s\t%s\t%s\t%s\n' "$$" "$BASHPID" "$BASH_SUBSHELL" "${FUNCNAME[1]}" "$*" >> "$CLOCK_TRACE"
+            printf 'python\t%s\t%s\t%s\t%s\t%s\n' "$$" "$BASHPID" "$BASH_SUBSHELL" "${FUNCNAME[1]}" "$*" >&"$CLOCK_TRACE_FD"
         fi
         command python3 "$@"
     }
@@ -2157,7 +2168,7 @@ def browse_run(name, plan, dom_delays, samples, **overrides):
         state_.update(ctx=None, ctx_key=None, plan=plan, sample={}, puts=[], badges=[], order=[], requests=[])
     for f in ('dom-count', 'dom-args', 'page-parses', 'clock-trace'):
         (browse_dir / f).unlink(missing_ok=True)
-    (browse_dir / 'dom-delays').write_text(json.dumps(dom_delays))
+    (browse_dir / 'dom-delays').write_text(''.join(f'{d}\n' for d in dom_delays))
     seed()
     audit = IdsAudit()
     result, manifest, _, _, logs = run(name, directory=browse_dir / 'evidence', audit=audit,
@@ -2197,10 +2208,19 @@ try:
     # startup there is unrelated noise, not part of this sample's delay.
     # Exact per-sample and published additive accounting above also prevents
     # moving these costs into residual or double-charging another component.
+    # Per-sample misattribution guard: every OTHER component of the SAME
+    # sample served only undelayed requests (2 badge batches / 3 pages / one
+    # DOM launch), so it must stay below ONE delayed unit of the delayed
+    # stage; charging even a single delayed request to the wrong component
+    # fails, independently of any other sample's noise.
+    unit = dict(channel_items=PAGE_DELAY, badge_states=BADGE_DELAY, dom_materialise=DOM_DELAY)
     for key, stage, added in ((('list_load', 'movie', 1), 'channel_items', 3 * PAGE_DELAY),
                               (('list_load', 'movie', 2), 'badge_states', 2 * BADGE_DELAY),
                               (('list_load', 'movie', 3), 'dom_materialise', DOM_DELAY)):
         assert sec(key, stage) >= added, (key, stage, browse[key])
+        for other in components:
+            if other != stage:
+                assert sec(key, other) < unit[stage], (key, other, 'misattributed delay', browse[key])
     # Mixed costs in one sample.
     mixed = ('sort_change', 'movie', 1)
     for stage, added in (('channel_items', 0.3), ('badge_states', 0.4), ('dom_materialise', 0.3)):
