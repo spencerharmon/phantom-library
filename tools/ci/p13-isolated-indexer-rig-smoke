@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Independent rig-lifecycle callback (NOT the P13 latency/playback acceptance).
+
+Consumes the same P13_CONFIG contract as the pending P13 harness and proves the
+rig is real: the inactive plugin is effectively bound to the owned Prowlarr
+(distinct URL and key from production), the owned Prowlarr holds real enabled
+upstreams and answers a real search, a fault listener on fault_bind_host is
+reachable by that Prowlarr, and an inactive-plugin source refresh performs fresh
+directory discovery through the owned Prowlarr (the registered fault indexer is
+contacted). The probe indexer is removed in finally and verified absent.
+
+  --fail   exit 1 after all checks (exercises the launcher's failing-run cleanup)
+"""
+import http.server as httpserver
+import json
+import os
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from p13_isolated_indexer_rig import (Jellyfin, Prowlarr, RigError, http,  # noqa: E402
+                                      require)
+
+CAPS = (b'<?xml version="1.0" encoding="UTF-8"?><caps><server title="p13 rig smoke"/>'
+        b'<limits max="100" default="100"/><searching><search available="yes" supportedParams="q"/>'
+        b'<movie-search available="yes" supportedParams="q,imdbid"/>'
+        b'<tv-search available="yes" supportedParams="q,season,ep"/></searching>'
+        b'<categories><category id="2000" name="Movies"/><category id="5000" name="TV"/></categories></caps>')
+# One well-formed Torznab item so Prowlarr's save-time connection test accepts the
+# probe. This listener proves reachability/discovery only; it is not the P13 hung fault.
+RSS = (b'<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">'
+       b'<channel><title>p13 rig smoke</title><item><title>p13 rig smoke probe 2026</title>'
+       b'<guid>p13-rig-smoke-0</guid><pubDate>Sat, 05 Dec 2026 00:00:00 +0000</pubDate><size>1048576</size>'
+       b'<link>magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567</link>'
+       b'<enclosure url="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" length="1048576" type="application/x-bittorrent"/>'
+       b'<torznab:attr name="category" value="2000"/><torznab:attr name="seeders" value="0"/>'
+       b'<torznab:attr name="infohash" value="0123456789abcdef0123456789abcdef01234567"/>'
+       b'</item></channel></rss>')
+
+
+class Listener(httpserver.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, host):
+        super().__init__((host, 0), Handler)
+        self.prefix = "/" + uuid.uuid4().hex
+        self.hits = []
+
+
+class Handler(httpserver.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass  # request URLs carry Prowlarr's per-indexer apikey
+
+    def do_GET(self):
+        u = urllib.parse.urlsplit(self.path)
+        if not u.path.startswith(self.server.prefix + "/"):
+            self.send_error(404)
+            return
+        t = urllib.parse.parse_qs(u.query).get("t", [""])[0]
+        self.server.hits.append(t)
+        body = CAPS if t == "caps" else RSS
+        self.send_response(200)
+        self.send_header("Content-Type", "application/xml")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def main():
+    fail = "--fail" in sys.argv[1:]
+    with open(os.environ["P13_CONFIG"]) as fh:
+        cfg = json.load(fh)
+    require(oct(os.stat(os.environ["P13_CONFIG"]).st_mode & 0o777) == "0o600", "P13_CONFIG is not private")
+    rig_jf = Jellyfin(cfg["jellyfin_url"], cfg["jellyfin_token"])
+    prod_jf = Jellyfin(cfg["production_jellyfin_url"], cfg["production_jellyfin_token"])
+    require(rig_jf.server_id() == cfg["rig_server_id"], "rig server id mismatch")
+    require(rig_jf.plugin_version() == cfg["plugin_version"], "rig plugin version mismatch")
+    rc, pc = rig_jf.config(), prod_jf.config()
+    require(rc["ProwlarrBaseUrl"] == cfg["prowlarr_internal_url"] and rc["ProwlarrApiKey"] == cfg["prowlarr_token"],
+            "inactive plugin is not bound to the owned Prowlarr")
+    require(rc["ProwlarrBaseUrl"].rstrip("/") != pc["ProwlarrBaseUrl"].rstrip("/")
+            and rc["ProwlarrApiKey"] != pc["ProwlarrApiKey"], "rig shares production Prowlarr URL/key")
+    p = Prowlarr(cfg["prowlarr_url"], cfg["prowlarr_token"])
+    enabled = [r for r in p.call("/api/v1/indexer") if r.get("enable")]
+    require(enabled, "owned Prowlarr has no enabled upstreams")
+    upstream_hits = 0
+    for q in ("big buck bunny", "night of the living dead", "ubuntu"):
+        try:
+            rows = p.call("/api/v1/search?" + urllib.parse.urlencode({"query": q, "type": "search"}), timeout=300)
+        except RigError:
+            continue
+        upstream_hits = len(rows or [])
+        if upstream_hits:
+            break
+    require(upstream_hits > 0, "owned Prowlarr real upstream search returned nothing")
+    print(f"smoke: owned Prowlarr real upstreams={len(enabled)} search results={upstream_hits}", flush=True)
+
+    srv = Listener(cfg["fault_bind_host"])
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    name = "p13-rig-smoke-" + uuid.uuid4().hex[:10]
+    try:
+        schema = [s for s in p.call("/api/v1/indexer/schema")
+                  if s.get("implementation") == "Torznab" and s.get("name") == "Generic Torznab"]
+        require(len(schema) == 1, "no unambiguous Generic Torznab schema")
+        body = schema[0]
+        body.pop("id", None)
+        body.update(name=name, enable=True, priority=50, tags=[], appProfileId=enabled[0]["appProfileId"])
+        fields = {f["name"]: f for f in body["fields"]}
+        fields["baseUrl"]["value"] = f"http://{cfg['fault_advertise_host']}:{srv.server_port}{srv.prefix}"
+        if "apiPath" in fields:
+            fields["apiPath"]["value"] = "/api"
+        try:
+            p.call("/api/v1/indexer?forceSave=true", "POST", body, timeout=120)
+        except RigError as e:
+            raise RigError(f"probe indexer registration refused ({e}); listener saw {srv.hits}") from None
+        require("caps" in srv.hits or _wait(lambda: srv.hits, 20), "owned Prowlarr never reached the fault listener")
+        print(f"smoke: fault listener reached by owned Prowlarr ({len(srv.hits)} requests)", flush=True)
+        before = len([h for h in srv.hits if h != "caps"])
+        movie = _real_movie(cfg)
+        resp = http(cfg["jellyfin_url"].rstrip("/") + "/Plugins/PhantomLibrary/Items/" + movie + "/Sources?refresh=true",
+                    headers={"X-Emby-Token": cfg["jellyfin_token"]}, timeout=120)
+        require(isinstance(resp, dict), "inactive plugin source refresh failed")
+        require(_wait(lambda: len([h for h in srv.hits if h != "caps"]) > before, 30),
+                "inactive plugin refresh did not discover/search the owned Prowlarr's new indexer")
+        print(f"smoke: inactive plugin fresh discovery via owned Prowlarr confirmed ({movie}, "
+              f"{len(resp.get('Candidates') or [])} candidates)", flush=True)
+    finally:
+        for r in p.call("/api/v1/indexer"):
+            if r.get("name") == name:
+                p.call(f"/api/v1/indexer/{r['id']}", "DELETE")
+        require(not any(r.get("name") == name for r in p.call("/api/v1/indexer")), "probe indexer cleanup failed")
+        srv.shutdown()
+        srv.server_close()
+    if fail:
+        print("smoke: --fail requested; exiting 1 to exercise failing-run cleanup", flush=True)
+        return 1
+    print("smoke: PASS", flush=True)
+    return 0
+
+
+def _wait(pred, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.5)
+    return bool(pred())
+
+
+def _real_movie(cfg):
+    """A real catalogue movie from the inactive server's Phantom Movies channel."""
+    h = {"X-Emby-Token": cfg["jellyfin_token"]}
+    base = cfg["jellyfin_url"].rstrip("/")
+    ch = [c["Id"] for c in http(base + "/Channels", headers=h)["Items"] if c.get("Name") == "Phantom Movies"]
+    require(ch, "Phantom Movies channel not registered")
+    items = http(base + f"/Channels/{ch[0]}/Items?Limit=50&Fields=ProviderIds", headers=h)["Items"]
+    for it in items:
+        tmdb = (it.get("ProviderIds") or {}).get("Tmdb")
+        if tmdb and str(tmdb).isdigit() and len(it.get("Name", "")) > 3:
+            return f"movie_{tmdb}"
+    raise RigError("no real movie with a TMDB id")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (RigError, KeyError, ValueError) as e:
+        print(f"smoke: FAIL: {e}", flush=True)
+        sys.exit(1)
