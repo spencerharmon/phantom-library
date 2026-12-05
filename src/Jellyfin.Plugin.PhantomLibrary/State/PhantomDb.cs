@@ -1529,6 +1529,65 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
            || string.Equals(reason, "no_main_english_audio", StringComparison.Ordinal)
            || string.Equals(reason, "audio_probe_unsupported_format", StringComparison.Ordinal);
 
+    // ---- p14-player-stats-overlay: materialised source lookup ----
+
+    private static string MaterialisedSourceKey(int tmdbId, string type, int season, int episode)
+        => FormattableString.Invariant($"materialised-source/v1/{type}/{tmdbId}/{season}/{episode}");
+
+    /// <summary>Read only the successful materialisation snapshot, never the mutable recommendation cache.</summary>
+    public async Task<MaterialisedSource?> GetMaterialisedSourceAsync(
+        MaterialisedStateRow state, CancellationToken ct)
+    {
+        var json = await GetMetaAsync(MaterialisedSourceKey(state.TmdbId, state.Type, state.Season, state.Episode), ct).ConfigureAwait(false);
+        if (json is null) return null;
+        try
+        {
+            var binding = System.Text.Json.JsonSerializer.Deserialize<MaterialisedSourceBinding>(json);
+            return binding is { Version: 1 }
+                && binding.StubPath == state.StubPath && binding.FusePath == state.FusePath
+                && binding.MaterialisedAt == state.MaterialisedAt.ToUnixTimeSeconds()
+                ? binding.Source : null;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            // Unknown/corrupt optional metadata must never guess a playing hash.
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// p14-player-stats-overlay: the indexer release title for the materialised
+    /// source (the <c>source_candidates</c> row with the same item tuple and the
+    /// same magnet or info-hash). <paramref name="season"/>/<paramref name="episode"/>
+    /// use the -1 sentinel discipline of <c>source_candidates</c>. Null when the
+    /// candidate row has been swept/never cached.
+    /// </summary>
+    public async Task<string?> GetSourceCandidateTitleAsync(
+        int tmdbId, string type, int season, int episode, string magnet, string infoHash, string preferredPreset, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(type);
+        await using var conn = await OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"SELECT title
+            FROM source_candidates
+            WHERE tmdb_id = @tmdb AND type = @type AND season = @season AND episode = @episode
+              AND (magnet = @magnet OR lower(info_hash) = lower(@hash))
+              AND title <> ''
+            ORDER BY CASE WHEN magnet = @magnet THEN 0 ELSE 1 END,
+                     CASE WHEN preset = @preset THEN 0 ELSE 1 END,
+                     fetched_at DESC
+            LIMIT 1;";
+        cmd.AddWithValue("@tmdb", tmdbId);
+        cmd.AddWithValue("@type", type);
+        cmd.AddWithValue("@season", season);
+        cmd.AddWithValue("@episode", episode);
+        cmd.AddWithValue("@magnet", magnet ?? string.Empty);
+        cmd.AddWithValue("@hash", infoHash ?? string.Empty);
+        cmd.AddWithValue("@preset", preferredPreset ?? string.Empty);
+        var value = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return value is null or DBNull ? null : Convert.ToString(value, CultureInfo.InvariantCulture);
+    }
+
     // ---- source_candidates ----
 
     public async Task<IReadOnlyList<SourceCandidateRow>> ListSourceCandidatesAsync(
@@ -4804,7 +4863,7 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
     /// re-inserting a not-actually-evicted row does not reset its idle
     /// clock and make it look freshly materialised.
     /// </param>
-    public async Task InsertMaterialisedStateAsync(int tmdbId, string type, int season, int episode, string stubPath, string fusePath, CancellationToken ct, DateTimeOffset? materialisedAt = null)
+    public async Task InsertMaterialisedStateAsync(int tmdbId, string type, int season, int episode, string stubPath, string fusePath, CancellationToken ct, DateTimeOffset? materialisedAt = null, MaterialisedSource? source = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(type);
         ArgumentException.ThrowIfNullOrWhiteSpace(stubPath);
@@ -4814,6 +4873,9 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
         {
             await using var conn = await OpenAsync(ct).ConfigureAwait(false);
             await using var cmd = conn.CreateCommand();
+            await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            cmd.Transaction = tx;
+            var stamp = (materialisedAt ?? DateTimeOffset.UtcNow).ToUnixTimeSeconds();
             cmd.CommandText = _provider.TranslateUpsertSql(@"INSERT OR REPLACE INTO materialised_state
                 (tmdb_id, type, season, episode, stub_path, fuse_path, materialised_at)
                 VALUES (@tmdb, @type, @season, @episode, @stub, @fuse, @now);");
@@ -4823,8 +4885,22 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
             cmd.AddWithValue("@episode", episode);
             cmd.AddWithValue("@stub", stubPath);
             cmd.AddWithValue("@fuse", fusePath);
-            cmd.AddWithValue("@now", (materialisedAt ?? DateTimeOffset.UtcNow).ToUnixTimeSeconds());
+            cmd.AddWithValue("@now", stamp);
             await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            // Preserve a failed eviction's explicit original state; genuine new
+            // writes replace/clear the snapshot even when their paths are equal.
+            if (source is not null || materialisedAt is null)
+            {
+                cmd.Parameters.Clear();
+                cmd.CommandText = source is null
+                    ? "DELETE FROM plugin_meta WHERE key=@key;"
+                    : "INSERT INTO plugin_meta(key,value) VALUES(@key,@value) ON CONFLICT(key) DO UPDATE SET value=excluded.value;";
+                cmd.AddWithValue("@key", MaterialisedSourceKey(tmdbId, type, season, episode));
+                if (source is not null)
+                    cmd.AddWithValue("@value", System.Text.Json.JsonSerializer.Serialize(new MaterialisedSourceBinding(1, stubPath, fusePath, stamp, source)));
+                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+            await tx.CommitAsync(ct).ConfigureAwait(false);
         }
         finally
         {

@@ -3,8 +3,8 @@
   <PropertyGroup>
     <TargetFramework>net9.0</TargetFramework>
     <RootNamespace>Jellyfin.Plugin.PhantomLibrary</RootNamespace>
-    <AssemblyVersion>0.5.7.52</AssemblyVersion>
-    <FileVersion>0.5.7.52</FileVersion>
+    <AssemblyVersion>0.5.7.53</AssemblyVersion>
+    <FileVersion>0.5.7.53</FileVersion>
     <Version>0.5.7</Version>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -93,6 +93,7 @@
     <EmbeddedResource Include="Configuration\phantomKebab.js" />
     <EmbeddedResource Include="Configuration\phantomBadges.js" />
     <EmbeddedResource Include="Configuration\phantomShelves.js" />
+    <EmbeddedResource Include="Configuration\phantomPlayerStats.js" />
     <EmbeddedResource Include="Assets\splash.mp4" />
   </ItemGroup>
 
