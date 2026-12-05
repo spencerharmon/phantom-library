@@ -23,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also recognises the Phantom channel page by its header. The swarm-health
   BaseItem sync now converges the whole catalogue in one pass and writes
   orphan/non-TMDB channel items as unmeasured, so no NULL rating sorts first.
+- Playback attempts skipped by the unavailable-marker negative cache are now a
+  typed `Unavailable` materialise outcome (`MaterialisationOutcome.UnavailableResult`)
+  instead of an untyped error. `phantom_playback_outcome_total` records them as
+  `availability_abstain` rather than the catch-all `plugin_host_error`.
+  `POST /Plugins/PhantomLibrary/Materialise/{id}` answers 422 (was 500) and the
+  item action reports code `unavailable`. The message, including the marker expiry,
+  and the marker TTL are unchanged.
 
 ### Availability scheduling
 - PostgreSQL claims now use stored scheduling buckets and due-time keysets,
