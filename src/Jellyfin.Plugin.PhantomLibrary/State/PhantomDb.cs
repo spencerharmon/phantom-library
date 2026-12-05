@@ -382,7 +382,7 @@ public sealed record HiddenItemRow(int TmdbId, string Type, DateTimeOffset Hidde
 /// </summary>
 public sealed partial class PhantomDb : IDisposable
 {
-    public const int CurrentSchemaVersion = 24;
+    public const int CurrentSchemaVersion = 25;
 
     /// <summary>
     /// Sentinel written into a LEGACY 32-bit media-size column (<c>size</c>,
@@ -526,6 +526,7 @@ public sealed partial class PhantomDb : IDisposable
                 SwarmHealthItemIndexSql,
                 SwarmHealthCheckedIndexSql,
             }),
+        (24, 25, "v24_v25_indexer_health", new[] { IndexerHealthStore.TableSql }),
     };
 
     private const string SwarmHealthTableSql =
@@ -605,6 +606,8 @@ public sealed partial class PhantomDb : IDisposable
         _schemaLock.Dispose();
         _provider.ClearPool();
     }
+
+    internal Task<DbConnection> OpenIndexerHealthConnectionAsync(CancellationToken ct) => OpenAsync(ct);
 
     private async Task<DbConnection> OpenAsync(CancellationToken ct)
     {
@@ -742,7 +745,7 @@ public sealed partial class PhantomDb : IDisposable
         await using (var cmd = conn.CreateCommand())
         {
             cmd.Transaction = tx;
-            cmd.CommandText = SchemaV10Sql;
+            cmd.CommandText = SchemaV10Sql + IndexerHealthStore.TableSql;
             await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
