@@ -351,18 +351,19 @@ ANALYZE availability_items");
             // Background work then proceeds (bounded, same real worker).
             for (var i = 0; i < 20; i++) await worker.ProbeAvailabilityBatchAsync(cfg, 1, default);
             var probes = order.ToArray();
+            output.WriteLine("PROBE ORDER " + string.Join(" ", probes.Select(p => $"{p.Type[0]}{p.Tmdb}")));
             foreach (var type in new[] { "movie", "episode" })
             {
                 var user = probes.Select((p, i) => (p, i)).Where(x => x.p.Type == type && opened.Contains(x.p.Tmdb)).Select(x => x.i).ToList();
-                var background = probes.Select((p, i) => (p, i)).Where(x => x.p.Type == type && x.p.Tmdb >= 5_000_001).Select(x => x.i).ToList();
+                var background = probes.Select((p, i) => (p, i)).Where(x => x.p.Type == type && !opened.Contains(x.p.Tmdb)).Select(x => x.i).ToList();
                 Assert.NotEmpty(user);
                 Assert.NotEmpty(background);
                 Assert.True(user.Max() < background.Min(), $"{type}: user probe after background probe");
             }
-            var backgroundDone = await Count("tmdb_id>=5000001 AND checked_at IS NOT NULL");
+            var backgroundDone = await Count($"tmdb_id>=5000001 AND tmdb_id<>{FreshSeries} AND checked_at IS NOT NULL");
             Assert.Equal((long)(probes.Length - userProbes), backgroundDone);
             output.WriteLine($"TIMING admission+background phase done at {timer.Elapsed}");
-            Assert.Equal(0L, await Count("tmdb_id>=5000001 AND checked_at IS NOT NULL AND priority<>0")); // completion releases budget
+            Assert.Equal(0L, await Count($"tmdb_id>=5000001 AND tmdb_id<>{FreshSeries} AND checked_at IS NOT NULL AND priority<>0")); // completion releases budget
             Assert.Equal(2L * Budget - backgroundDone, (await db.CountAvailabilityIntentAsync("movie", DateTimeOffset.UtcNow, default)).OutstandingBackground
                 + (await db.CountAvailabilityIntentAsync("episode", DateTimeOffset.UtcNow, default)).OutstandingBackground);
             Assert.Equal(1L, await Count($"tmdb_id={OpenedMovie} AND type='movie' AND status='available' AND priority=100 AND next_check_at<{PhantomDb.DormantDue} AND next_check_at>{DateTimeOffset.UtcNow.AddDays(6).ToUnixTimeSeconds()}")); // TTL re-entry
