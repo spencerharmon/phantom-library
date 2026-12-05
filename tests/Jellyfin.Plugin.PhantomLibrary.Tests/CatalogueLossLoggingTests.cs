@@ -72,7 +72,7 @@ public sealed class CatalogueLossLoggingTests
         Assert.Equal(("video_stream", "removed_phantom"), mw.Inspect("GET", "/Videos/6b14bddf23d2890c1053ea63caa7426b/stream.mkv"));
 
         Assert.Equal(3, log.Errors.Count);
-        Assert.All(log.Errors, e => Assert.Contains("Season \"Season 1\"", e, StringComparison.Ordinal));
+        Assert.All(log.Errors, e => Assert.Contains("Season Season 1", e, StringComparison.Ordinal));
     }
 
     [Fact]

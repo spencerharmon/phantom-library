@@ -51,6 +51,11 @@ public sealed class PhantomRemovalLedger
         "Item/playback API requests that returned 404, by route and cause (removed_phantom|unknown).",
         new Prometheus.CounterConfiguration { LabelNames = new[] { "route", "cause" } });
 
+    private static readonly string[] ItemTypes = { "Movie", "Series", "Season", "Episode", "Folder" };
+    private static readonly string[] Routes = { "item", "playback_info", "video_stream", "audio_stream", "shows" };
+    private static readonly string[] Causes = { "removed_phantom", "unknown" };
+    private static int _seeded;
+
     private readonly ConcurrentDictionary<Guid, RemovedItem> _items = new();
     private readonly Func<DateTimeOffset> _clock;
 
@@ -62,6 +67,36 @@ public sealed class PhantomRemovalLedger
     internal PhantomRemovalLedger(Func<DateTimeOffset> clock)
     {
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
+        SeedZeroSeries();
+    }
+
+    /// <summary>
+    /// Create every counter series at 0 at startup. An alert on increase() needs a previous
+    /// sample; a series that is born at 1 makes the FIRST removal / 404 after a restart — the
+    /// case that matters most — invisible to it.
+    /// </summary>
+    private static void SeedZeroSeries()
+    {
+        if (System.Threading.Interlocked.Exchange(ref _seeded, 1) == 1)
+        {
+            return;
+        }
+
+        foreach (var type in ItemTypes)
+        {
+            Removed.Add(0, new KeyValuePair<string, object?>("type", type));
+            RemovedProm.WithLabels(type);
+        }
+
+        MassRemovals.Add(0);
+        foreach (var route in Routes)
+        {
+            foreach (var cause in Causes)
+            {
+                MissingRequests.Add(0, new KeyValuePair<string, object?>("route", route), new KeyValuePair<string, object?>("cause", cause));
+                MissingRequestsProm.WithLabels(route, cause);
+            }
+        }
     }
 
     /// <summary>Gets the number of remembered removals.</summary>

@@ -50,7 +50,7 @@ public sealed partial class MissingItemRequestLogger
         {
             PhantomRemovalLedger.RecordMissingRequest(route, "removed_phantom");
             _logger.LogError(
-                "Request for a Phantom item Jellyfin removed {Ago} ago: {Type} \"{Name}\" ({Id}) — {Method} {Path} returned 404 (detail page / playback failed for the user)",
+                "Request for a Phantom item Jellyfin removed {Ago} ago: {Type} {Name} ({Id}) — {Method} {Path} returned 404 (detail page / playback failed for the user)",
                 DateTimeOffset.UtcNow - removed.RemovedAt,
                 removed.Type,
                 removed.Name,

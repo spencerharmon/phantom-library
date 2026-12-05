@@ -86,7 +86,7 @@ public sealed class CatalogueRemovalMonitor : IHostedService, IDisposable
             _current[type] = _current.GetValueOrDefault(type) + 1;
             if (_burstSamples.Count < 10)
             {
-                _burstSamples.Add($"{type} \"{item.Name}\"");
+                _burstSamples.Add($"{type} '{item.Name}'");
             }
         }
 
