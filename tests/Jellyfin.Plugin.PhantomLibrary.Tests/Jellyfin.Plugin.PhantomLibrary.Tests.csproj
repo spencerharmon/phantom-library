@@ -21,5 +21,8 @@
     <ProjectReference Include="..\..\jellyfin\MediaBrowser.Common\MediaBrowser.Common.csproj" />
     <ProjectReference Include="..\..\jellyfin\MediaBrowser.Controller\MediaBrowser.Controller.csproj" />
     <ProjectReference Include="..\..\jellyfin\MediaBrowser.Model\MediaBrowser.Model.csproj" />
+    <!-- p12b-midfile-read-resilience: the REAL Jellyfin ExceptionMiddleware and
+         FileStreamResponseHelpers (static PhysicalFileResult) in the Kestrel test host. -->
+    <ProjectReference Include="..\..\jellyfin\Jellyfin.Api\Jellyfin.Api.csproj" />
   </ItemGroup>
 </Project>

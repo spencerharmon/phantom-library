@@ -32,6 +32,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     {
         Instance = this;
         Diagnostics.PhantomFlowMetrics.SeedPlaybackOutcomes();
+        Playback.MidfileReadRecoveryService.SeedOutcomes();
     }
 
     /// <summary>

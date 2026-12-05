@@ -73,6 +73,14 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
         // cost is a few indexed reads + one bounded gostream GET.
         serviceCollection.AddSingleton<Playback.PlayerStatsService>();
 
+        // p12b-midfile-read-resilience: a failed mid-file FUSE read of a materialised
+        // item is retried / switched to the next viable candidate / answered with a
+        // typed outcome instead of Jellyfin's untyped HTTP 500. Global MVC RESULT
+        // filter (runs inside Jellyfin's ExceptionMiddleware, around PhysicalFileResult).
+        serviceCollection.AddSingleton<Playback.MidfileReadRecoveryService>();
+        serviceCollection.AddSingleton<Playback.MidfileReadResilienceFilter>();
+        serviceCollection.AddSingleton<Microsoft.Extensions.Options.IConfigureOptions<Microsoft.AspNetCore.Mvc.MvcOptions>, Playback.MidfileReadResilienceMvcSetup>();
+
         // Indexers — registered as IIndexerClient in the order Prowlarr → Torrentio.
         // p13-parallel-indexer-search: the discovered Prowlarr indexer list is a
         // process-wide TTL cache (ProwlarrClient itself is a transient typed client).

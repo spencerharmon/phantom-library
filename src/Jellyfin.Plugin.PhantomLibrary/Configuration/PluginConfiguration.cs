@@ -127,6 +127,9 @@ public class PluginConfiguration : BasePluginConfiguration
 
         SourcePickerPreset = "gostream-default";
         UnavailableRetryAfterHours = 24;
+        MidfileReadRecoveryEnabled = true;
+        MidfileReadRetryBudgetSeconds = 20;
+        MidfileDeadSourceRetryHours = 6;
         MagnetCacheTtlHours = 24 * 7;
         MagnetCacheBuildLeaseMinutes = 10;
         MagnetCacheSweepEnabled = true;
@@ -639,6 +642,31 @@ public class PluginConfiguration : BasePluginConfiguration
     /// episode) tuple before the indexers are re-consulted.
     /// </summary>
     public int UnavailableRetryAfterHours { get; set; }
+
+    /// <summary>
+    /// p12b-midfile-read-resilience master switch: wrap Jellyfin's static
+    /// direct-play file results for materialised Phantom items so a failed FUSE
+    /// range read is retried/switched or answered with a typed outcome instead
+    /// of an untyped HTTP 500.
+    /// </summary>
+    public bool MidfileReadRecoveryEnabled { get; set; }
+
+    /// <summary>
+    /// Elapsed request time (seconds, clamped 0–120) below which a failed
+    /// mid-file read with a non-terminal engine cause (slow / busy / unloaded /
+    /// unknown) is retried ONCE on the same source in the same request. Past it
+    /// the request answers a typed 503 + Retry-After so the player re-requests
+    /// the range rather than hanging past its own socket timeout.
+    /// </summary>
+    public int MidfileReadRetryBudgetSeconds { get; set; }
+
+    /// <summary>
+    /// How long (hours, clamped 1–168) a candidate whose demanded mid-file range
+    /// made NO progress (gostream <c>no_progress</c>) stays excluded after the
+    /// automatic switch. Deliberately short: <c>no_progress</c> is an observation
+    /// within one bounded budget, not proof the swarm can never recover.
+    /// </summary>
+    public int MidfileDeadSourceRetryHours { get; set; }
 
     /// <summary>
     /// Per-magnet cache TTL written into <c>magnet_cache</c> rows.

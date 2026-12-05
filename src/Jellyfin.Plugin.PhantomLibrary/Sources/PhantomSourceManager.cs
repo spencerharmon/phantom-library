@@ -57,6 +57,9 @@ public sealed record PhantomSourcesResponse
     public string? ProbeErrorMessage { get; init; }
 }
 
+/// <summary>p12b-midfile-read-resilience: the playing source of a materialised item.</summary>
+public sealed record PlayingSource(MaterialisedStateRow State, string InfoHash, string Magnet, long Size, bool Witnessed);
+
 public sealed record PhantomMaterialiseCandidateRequest
 {
     public string? Magnet { get; init; }
@@ -393,6 +396,144 @@ public sealed class PhantomSourceManager
             key.Season,
             key.Episode,
             MaterialiseTrigger.Manual,
+            ct).ConfigureAwait(false);
+        return FromRejectMaterialisationOutcome(outcome);
+    }
+
+    /// <summary>
+    /// p12b-midfile-read-resilience: the playing source of a materialised item as
+    /// the read-recovery path sees it. <see cref="PlayingSource.Witnessed"/> is
+    /// true when it comes from the immutable successful-source snapshot; false for
+    /// a legacy row whose hash is only the (mutable) magnet-cache recommendation —
+    /// callers must corroborate such a hash (e.g. with a gostream observation of
+    /// the failing range) before acting on it. Null when not materialised or no
+    /// hash is known.
+    /// </summary>
+    public async Task<PlayingSource?> GetPlayingSourceAsync(string externalId, CancellationToken ct)
+    {
+        if (!TryResolveKey(externalId, out var key))
+        {
+            return null;
+        }
+
+        var state = await _db.GetMaterialisedStateAsync(key.TmdbId, key.Type, key.SeasonSentinel, key.EpisodeSentinel, ct)
+            .ConfigureAwait(false);
+        if (state is null)
+        {
+            return null;
+        }
+
+        var snapshot = await _db.GetMaterialisedSourceAsync(state, ct).ConfigureAwait(false);
+        if (snapshot is not null)
+        {
+            var hash = Playback.PlayerStatsService.NormaliseInfoHash(snapshot.InfoHash)
+                ?? Playback.PlayerStatsService.NormaliseInfoHash(Playback.PlayerStatsService.ExtractBtih(snapshot.Magnet));
+            return hash is null ? null : new PlayingSource(state, hash, snapshot.Magnet, snapshot.Size, Witnessed: true);
+        }
+
+        var imdb = await ResolveImdbAsync(key, ct).ConfigureAwait(false);
+        var entry = await _db.GetCachedMagnetAsync(CacheKey(key, imdb, _configProvider().SourcePickerPreset), ct).ConfigureAwait(false);
+        if (entry is null)
+        {
+            return null;
+        }
+
+        var legacyHash = Playback.PlayerStatsService.NormaliseInfoHash(entry.InfoHash)
+            ?? Playback.PlayerStatsService.NormaliseInfoHash(Playback.PlayerStatsService.ExtractBtih(entry.Magnet));
+        return legacyHash is null ? null : new PlayingSource(state, legacyHash, entry.Magnet, entry.Size, Witnessed: false);
+    }
+
+    /// <summary>
+    /// p12b-midfile-read-resilience: automatic switch away from a playing
+    /// candidate whose demanded mid-file range made no progress. Reuses the
+    /// RejectCurrent candidate machinery (ranked cached candidates in P13 order,
+    /// failure cache, shared-hash-safe removal, Materialiser validation of the
+    /// next allowed candidate) with three differences from the operator action:
+    /// the failure is <paramref name="reason"/> with a SHORT retry window (a
+    /// bounded no-progress observation is not permanent death); the switch only
+    /// happens if <paramref name="expectedHash"/> is still the playing hash (a
+    /// concurrent read already switched → <c>source_changed</c>, no double
+    /// reject); and when no alternate exists the current state is KEPT (nothing
+    /// better to play, and the swarm may recover) → <c>no_alternate</c>.
+    /// </summary>
+    public async Task<PhantomSourceOperationResult> FailoverPlayingSourceAsync(
+        string externalId, string expectedHash, string reason, TimeSpan retryAfter, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedHash);
+        ArgumentException.ThrowIfNullOrWhiteSpace(reason);
+        if (!TryResolveKey(externalId, out var key))
+        {
+            return Result(PhantomSourceOperationStatus.NotFound, "not_found", "Phantom movie or episode external id not found");
+        }
+
+        await ClearStaleInFlightAsync(key, ct).ConfigureAwait(false);
+        if (await _db.IsMaterialiseInFlightAsync(key.TmdbId, key.Type, key.SeasonSentinel, key.EpisodeSentinel, ct).ConfigureAwait(false))
+        {
+            return Result(PhantomSourceOperationStatus.InFlight, "in_flight", "Materialisation already in flight");
+        }
+
+        var playing = await GetPlayingSourceAsync(externalId, ct).ConfigureAwait(false);
+        if (playing is null)
+        {
+            return Result(PhantomSourceOperationStatus.NoCurrent, "no_current", "No current materialised source with a known hash exists");
+        }
+
+        if (!string.Equals(playing.InfoHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+        {
+            return Result(PhantomSourceOperationStatus.InFlight, "source_changed", "Playing source already changed");
+        }
+
+        var meta = await _db.GetTmdbMetadataAsync(key.TmdbId, key.MetadataType, ct).ConfigureAwait(false);
+        if (meta is null)
+        {
+            return Result(PhantomSourceOperationStatus.NoAlternate, "no_alternate", "No metadata is cached for this item, so no alternate source can be selected");
+        }
+
+        var imdb = await ResolveImdbAsync(key, ct).ConfigureAwait(false);
+        bool IsAlternate(CandidateWithFailure c)
+            => !string.Equals(c.Candidate.Magnet, playing.Magnet, StringComparison.Ordinal)
+               && !string.Equals(
+                   Playback.PlayerStatsService.NormaliseInfoHash(c.Candidate.InfoHash),
+                   playing.InfoHash,
+                   StringComparison.OrdinalIgnoreCase);
+
+        // Cached P13-ranked candidates first (no indexer traffic on the hot path);
+        // only when none survive, reuse the P13 parallel indexer search (probe).
+        var (ranked, _, _) = await GetRankedCandidatesAsync(key, imdb, meta, includeRejected: false, currentMagnet: playing.Magnet, allowProbe: false, ct).ConfigureAwait(false);
+        var hasAlternate = ranked.Any(IsAlternate);
+        if (!hasAlternate)
+        {
+            (ranked, _, _) = await GetRankedCandidatesAsync(key, imdb, meta, includeRejected: false, currentMagnet: playing.Magnet, allowProbe: true, ct).ConfigureAwait(false);
+            hasAlternate = ranked.Any(IsAlternate);
+        }
+
+        if (!hasAlternate)
+        {
+            return Result(PhantomSourceOperationStatus.NoAlternate, "no_alternate", "No non-rejected alternate candidate is available; current source kept");
+        }
+
+        var cfg = _configProvider();
+        var cacheKey = CacheKey(key, imdb, cfg.SourcePickerPreset);
+        var now = DateTimeOffset.UtcNow;
+        await _db.MarkMagnetFailedAsync(
+            new MagnetFailureKey(cacheKey.TmdbId, cacheKey.ImdbId, cacheKey.Type, cacheKey.Season, cacheKey.Episode, cacheKey.Preset, playing.Magnet),
+            new MagnetFailureEntry
+            {
+                InfoHash = playing.InfoHash,
+                Reason = reason,
+                FailedAt = now,
+                RetryAfter = now.Add(retryAfter),
+                ValidationPolicyVersion = cfg.SourceValidationPolicyVersion,
+            },
+            ct).ConfigureAwait(false);
+
+        await DeleteCurrentStateAndMaybeRemoveAsync(key, playing.State, playing.InfoHash, ct).ConfigureAwait(false);
+        var outcome = await _materialiser.MaterialiseAsync(
+            key.TmdbId,
+            key.Type,
+            key.Season,
+            key.Episode,
+            MaterialiseTrigger.Play,
             ct).ConfigureAwait(false);
         return FromRejectMaterialisationOutcome(outcome);
     }

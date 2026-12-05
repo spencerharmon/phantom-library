@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Mid-file read resilience for materialised items (p12b-midfile-read-resilience,
+  ROI P12b). A failed static range read in the middle of a materialised movie or
+  episode (gostream FUSE ETIMEDOUT/EINTR/ENOENT/EIO) no longer surfaces as
+  Jellyfin's untyped HTTP 500 after ~42 s. A global MVC result filter around the
+  static `PhysicalFileResult` reads gostream's typed `last_read_outcome`
+  (gostream:phantom-midfile-seek-read-contract) for THIS range: `no_progress`
+  switches to the next viable candidate (cached P13 ranking, P13 search when none
+  cached; failure cached `midfile_no_progress` for `MidfileDeadSourceRetryHours`,
+  default 6) and serves the SAME offset when the replacement is byte-identical,
+  else answers 409 `midfile_source_switched` (reopen at the same position; a
+  different encoding is never spliced at a byte offset); slow/busy/unloaded/
+  unknown is retried once within `MidfileReadRetryBudgetSeconds` (default 20) and
+  otherwise answers a typed 503 + Retry-After. Every outcome carries
+  `X-Phantom-Playback-Outcome` and is counted in
+  `phantom_midfile_read_outcome_total{item_type,cause}`. Unknown/stale engine
+  evidence never triggers a switch. Kill switch: `MidfileReadRecoveryEnabled`.
+  Needs the gostream image carrying the read-range contract for the typed causes;
+  older images degrade to retry + `midfile_unknown`. No schema change.
 - Catalogue-loss observability. Every Phantom channel item Jellyfin removes is
   counted (`phantom_catalogue_items_removed_total{type}`); when removals in a
   minute reach `CatalogueMassRemovalThreshold` (default 100) an ERROR names the

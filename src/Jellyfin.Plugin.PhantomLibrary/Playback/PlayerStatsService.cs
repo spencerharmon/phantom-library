@@ -303,7 +303,7 @@ public sealed class PlayerStatsService
     /// items and real library content are not phantom-materialised and carry no
     /// plugin-chosen source).
     /// </summary>
-    private static bool TryParsePlayable(BaseItem item, out ChannelItemId parsed)
+    internal static bool TryParsePlayable(BaseItem item, out ChannelItemId parsed)
     {
         parsed = null!;
         if (!ChannelIds.IsPhantom(item.ChannelId)

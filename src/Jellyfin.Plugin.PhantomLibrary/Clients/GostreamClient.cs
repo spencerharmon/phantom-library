@@ -365,6 +365,75 @@ public sealed class GostreamClient : IGostreamClient
         throw new GostreamBadRequestException($"gostream stats {status}: {err}");
     }
 
+    public async Task<GostreamReadOutcomeLookup> GetLastReadOutcomeAsync(string infoHash, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(infoHash))
+        {
+            throw new ArgumentException("infoHash required", nameof(infoHash));
+        }
+
+        var url = BuildUrl("/api/library/stats?hash=" + Uri.EscapeDataString(infoHash));
+        using var message = new HttpRequestMessage(HttpMethod.Get, url);
+        AddLibraryAuthHeader(message);
+        HttpResponseMessage response;
+        try
+        {
+            response = await _http.SendAsync(message, ct).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex)
+        {
+            _logger.LogDebug(ex, "gostream last_read_outcome lookup failed for {Hash}", infoHash);
+            return new GostreamReadOutcomeLookup(GostreamReadOutcomeAvailability.Unreachable, false, null);
+        }
+
+        using (response)
+        {
+            var status = (int)response.StatusCode;
+            if (status != 200 && status != 404)
+            {
+                _logger.LogDebug("gostream last_read_outcome lookup for {Hash} returned {Status}", infoHash, status);
+                return new GostreamReadOutcomeLookup(GostreamReadOutcomeAvailability.Unreachable, false, null);
+            }
+
+            ReadOutcomeEnvelopeDto? body;
+            try
+            {
+                body = await response.Content.ReadFromJsonAsync<ReadOutcomeEnvelopeDto>(JsonOpts, ct).ConfigureAwait(false);
+            }
+            catch (JsonException)
+            {
+                body = null;
+            }
+
+            // A plain route 404 ("404 page not found") is NOT the typed hash-not-loaded
+            // answer: the running image predates the contract. Same for any 200/404 whose
+            // body is not the documented JSON shape.
+            var typed404 = status == 404 && string.Equals(body?.Error, "torrent_not_found", StringComparison.Ordinal);
+            var valid200 = status == 200 && !string.IsNullOrWhiteSpace(body?.Hash);
+            if (!typed404 && !valid200)
+            {
+                return new GostreamReadOutcomeLookup(GostreamReadOutcomeAvailability.ContractUnavailable, false, null);
+            }
+
+            var dto = body!.LastReadOutcome;
+            GostreamReadOutcome? outcome = null;
+            if (dto is not null && !string.IsNullOrWhiteSpace(dto.Cause) && dto.Offset is { } off && dto.ObservedAt is { } at)
+            {
+                outcome = new GostreamReadOutcome
+                {
+                    Cause = dto.Cause!,
+                    FileId = dto.FileId,
+                    Offset = off,
+                    Length = dto.Length,
+                    Bytes = dto.Bytes,
+                    ObservedAt = at,
+                };
+            }
+
+            return new GostreamReadOutcomeLookup(GostreamReadOutcomeAvailability.Answered, valid200, outcome);
+        }
+    }
+
     public Task<bool> IsVaultModePresentAsync(CancellationToken ct)
     {
         // Probe /api/library/prestage/status?stub_path=__probe__ once per
@@ -598,6 +667,23 @@ public sealed class GostreamClient : IGostreamClient
         [JsonPropertyName("last_read_at")] public DateTimeOffset? LastReadAt { get; init; }
         [JsonPropertyName("torrent_sampled_at")] public DateTimeOffset? TorrentSampledAt { get; init; }
         [JsonPropertyName("stream_sampled_at")] public DateTimeOffset? StreamSampledAt { get; init; }
+    }
+
+    private sealed class ReadOutcomeEnvelopeDto
+    {
+        [JsonPropertyName("hash")] public string? Hash { get; init; }
+        [JsonPropertyName("error")] public string? Error { get; init; }
+        [JsonPropertyName("last_read_outcome")] public ReadOutcomeDto? LastReadOutcome { get; init; }
+    }
+
+    private sealed class ReadOutcomeDto
+    {
+        [JsonPropertyName("cause")] public string? Cause { get; init; }
+        [JsonPropertyName("file_id")] public int? FileId { get; init; }
+        [JsonPropertyName("offset")] public long? Offset { get; init; }
+        [JsonPropertyName("length")] public long? Length { get; init; }
+        [JsonPropertyName("bytes")] public long? Bytes { get; init; }
+        [JsonPropertyName("observed_at")] public DateTimeOffset? ObservedAt { get; init; }
     }
 
     private sealed class SelectedFileDto
