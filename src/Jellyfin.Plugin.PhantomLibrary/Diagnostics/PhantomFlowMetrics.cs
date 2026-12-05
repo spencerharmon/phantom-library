@@ -115,6 +115,32 @@ internal static class PhantomFlowMetrics
         "Definitive per-attempt phantom playback outcome, split by flow/item_type/cause.",
         new CounterConfiguration { LabelNames = new[] { "flow", "item_type", "cause" } });
 
+    private static readonly Counter<long> MaterialisedSourceReverify = Meter.CreateCounter<long>(
+        "phantom_materialised_source_reverify_total",
+        unit: "{item}",
+        description: "Materialised items whose served source failed re-verification, by result (rejected|replaced|replace_failed) and reason.");
+
+    private static readonly Counter MaterialisedSourceReverifyPrometheus = Metrics.CreateCounter(
+        "phantom_materialised_source_reverify_total",
+        "Materialised items whose served source failed re-verification, by result (rejected|replaced|replace_failed) and reason.",
+        new CounterConfiguration { LabelNames = new[] { "result", "reason" } });
+
+    /// <summary>
+    /// Records a materialised item whose served source failed re-verification under the current
+    /// validation policy (<c>rejected</c>) and whether it was re-materialised (<c>replaced</c>)
+    /// or left without a source (<c>replace_failed</c>).
+    /// </summary>
+    /// <param name="result">rejected | replaced | replace_failed.</param>
+    /// <param name="reason">The validation reason the served source failed with.</param>
+    public static void RecordMaterialisedSourceReverify(string result, string reason)
+    {
+        MaterialisedSourceReverify.Add(
+            1,
+            new KeyValuePair<string, object?>("result", result),
+            new KeyValuePair<string, object?>("reason", reason));
+        MaterialisedSourceReverifyPrometheus.WithLabels(result, reason).Inc();
+    }
+
     /// <summary>Instrument name of the loaded-build information gauge.</summary>
     public const string RuntimeInfoName = "phantom_runtime_info";
 

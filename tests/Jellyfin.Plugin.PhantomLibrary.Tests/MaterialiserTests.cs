@@ -675,6 +675,104 @@ public class MaterialiserTests : IDisposable
     }
 
     [Fact]
+    public async Task Reverify_MaterialisedFromPackThatNowFailsPolicy_IsReplacedByValidCandidate()
+    {
+        // 2026-12 Yojimbo: materialised in September from a 50-film pack whose largest file was
+        // another film; never re-evaluated. Re-verification must re-validate the SERVED source
+        // under the current policy and re-materialise from the best valid candidate.
+        using var db = await NewDbAsync();
+        await SeedMovieMetadataAsync(db, 42);
+        const string packHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa08079cb5";
+        const string goodHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb5ac0f587";
+        var pack = new MagnetCandidate("magnet:?xt=urn:btih:" + packHash, packHash, 362L * 1024 * 1024 * 1024, 13, "prowlarr") { Title = "IMDB TOP 101-150 BluRay 1080p" };
+        var good = new MagnetCandidate("magnet:?xt=urn:btih:" + goodHash, goodHash, 2L * 1024 * 1024 * 1024, 100, "prowlarr") { Title = "Test Movie (2001) [1080p]" };
+        await db.UpsertSourceCandidatesAsync(42, "movie", -1, -1, "test", new[] { pack, good }, "magnet_cache_builder", TimeSpan.FromHours(1), CancellationToken.None);
+        var packFuse = Path.Combine(_fuseMount, "Test_Movie_2001_08079cb5.mkv");
+        File.WriteAllText(packFuse, "x");
+        await db.InsertMaterialisedStateAsync(42, "movie", -1, -1, "/stub/pack", packFuse, CancellationToken.None);
+        string? addedMagnet = null;
+        var (sut, _, _, _, _, cfg) = BuildSut(
+            db,
+            magnets: Array.Empty<MagnetCandidate>(),
+            gostreamSetup: g =>
+            {
+                g.Setup(x => x.ValidateAsync(It.IsAny<GostreamValidateRequest>(), It.IsAny<CancellationToken>()))
+                    .ReturnsAsync((GostreamValidateRequest req, CancellationToken _) => req.Magnet == pack.Magnet
+                        ? new GostreamValidateResult { Status = "invalid", Reason = "target_movie_not_found", Hash = packHash, ValidationSessionId = string.Empty }
+                        : new GostreamValidateResult
+                        {
+                            Status = "valid",
+                            Hash = goodHash,
+                            SelectedFile = new GostreamSelectedFile { Id = 0, Path = "Test.Movie.2001.1080p.mp4", Size = 100 },
+                            ValidationSessionId = req.ValidationSessionId,
+                        });
+                g.Setup(x => x.AddAsync(It.IsAny<GostreamAddRequest>(), It.IsAny<CancellationToken>()))
+                    .ReturnsAsync((GostreamAddRequest req, CancellationToken _) =>
+                    {
+                        addedMagnet = req.Magnet;
+                        return new GostreamAddResult
+                        {
+                            StubPath = "/stub/good",
+                            FusePath = Path.Combine(_fuseMount, "Test_Movie_2001_5ac0f587.mkv"),
+                            Hash = goodHash,
+                            Size = 100,
+                        };
+                    });
+            });
+        cfg.SourceValidationParallelism = 1;
+        cfg.SourceValidationWindowSize = 1;
+        File.WriteAllText(Path.Combine(_fuseMount, "Test_Movie_2001_5ac0f587.mkv"), "x");
+        var row = await db.GetMaterialisedStateAsync(42, "movie", -1, -1, CancellationToken.None);
+
+        var verdict = await sut.ReverifyMaterialisedSourceAsync(row!, CancellationToken.None);
+
+        Assert.Equal(MaterialisedSourceVerdict.Replaced, verdict);
+        Assert.Equal(good.Magnet, addedMagnet);
+        var after = await db.GetMaterialisedStateAsync(42, "movie", -1, -1, CancellationToken.None);
+        Assert.EndsWith("_5ac0f587.mkv", after!.FusePath, StringComparison.Ordinal);
+        var rows = await db.ListSourceCandidatesAsync(42, "movie", -1, -1, "test", includeExpired: true, CancellationToken.None);
+        var packRow = Assert.Single(rows, r => r.InfoHash == packHash);
+        Assert.Equal("invalid", packRow.ValidationStatus);
+        Assert.Equal(cfg.SourceValidationPolicyVersion, packRow.ValidationPolicyVersion);
+    }
+
+    [Fact]
+    public async Task Reverify_MaterialisedSourceStillValid_IsKept()
+    {
+        using var db = await NewDbAsync();
+        await SeedMovieMetadataAsync(db, 42);
+        const string hash = "cccccccccccccccccccccccccccccccc12345678";
+        var source = new MagnetCandidate("magnet:?xt=urn:btih:" + hash, hash, 3L * 1024 * 1024 * 1024, 50, "prowlarr") { Title = "Test Movie 2001 1080p" };
+        await db.UpsertSourceCandidatesAsync(42, "movie", -1, -1, "test", new[] { source }, "magnet_cache_builder", TimeSpan.FromHours(1), CancellationToken.None);
+        var fuse = Path.Combine(_fuseMount, "Test_Movie_2001_12345678.mkv");
+        File.WriteAllText(fuse, "x");
+        await db.InsertMaterialisedStateAsync(42, "movie", -1, -1, "/stub", fuse, CancellationToken.None);
+        var added = false;
+        var (sut, _, _, _, _, _) = BuildSut(
+            db,
+            magnets: Array.Empty<MagnetCandidate>(),
+            gostreamSetup: g =>
+            {
+                g.Setup(x => x.ValidateAsync(It.IsAny<GostreamValidateRequest>(), It.IsAny<CancellationToken>()))
+                    .ReturnsAsync(new GostreamValidateResult
+                    {
+                        Status = "valid",
+                        Hash = hash,
+                        SelectedFile = new GostreamSelectedFile { Id = 0, Path = "Test.Movie.2001.mkv", Size = 100 },
+                        ValidationSessionId = string.Empty,
+                    });
+                g.Setup(x => x.AddAsync(It.IsAny<GostreamAddRequest>(), It.IsAny<CancellationToken>()))
+                    .Callback(() => added = true)
+                    .ReturnsAsync(new GostreamAddResult { StubPath = "/x", FusePath = fuse, Hash = hash, Size = 1 });
+            });
+        var row = await db.GetMaterialisedStateAsync(42, "movie", -1, -1, CancellationToken.None);
+
+        Assert.Equal(MaterialisedSourceVerdict.Kept, await sut.ReverifyMaterialisedSourceAsync(row!, CancellationToken.None));
+        Assert.False(added);
+        Assert.Equal(fuse, (await db.GetMaterialisedStateAsync(42, "movie", -1, -1, CancellationToken.None))!.FusePath);
+    }
+
+    [Fact]
     public async Task Materialise_CacheHit_ReusesCachedCandidate_DoesNotProbeIndependently()
     {
         // p6-materialise-ttfb-fix: on a cache HIT (a pre-built source_candidate

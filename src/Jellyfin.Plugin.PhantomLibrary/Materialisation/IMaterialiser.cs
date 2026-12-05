@@ -124,4 +124,28 @@ public interface IMaterialiser
         MagnetCandidate selectedCandidate,
         MaterialiseTrigger trigger,
         CancellationToken ct);
+
+    /// <summary>
+    /// Re-checks the source an already-materialised item is actually served from against the
+    /// CURRENT validation policy and replaces it (re-materialise from the best valid candidate)
+    /// when it no longer passes. A materialised item is otherwise never re-evaluated.
+    /// </summary>
+    Task<MaterialisedSourceVerdict> ReverifyMaterialisedSourceAsync(State.MaterialisedStateRow row, CancellationToken ct)
+        => Task.FromResult(MaterialisedSourceVerdict.Unknown);
+}
+
+/// <summary>Result of <see cref="IMaterialiser.ReverifyMaterialisedSourceAsync"/>.</summary>
+public enum MaterialisedSourceVerdict
+{
+    /// <summary>The served source passes the current policy.</summary>
+    Kept,
+
+    /// <summary>The served source failed and the item was re-materialised from another candidate.</summary>
+    Replaced,
+
+    /// <summary>The served source failed; no other candidate could be materialised (state cleared).</summary>
+    ReplaceFailed,
+
+    /// <summary>Could not be judged (no candidate row for the served hash, transient validation error).</summary>
+    Unknown,
 }

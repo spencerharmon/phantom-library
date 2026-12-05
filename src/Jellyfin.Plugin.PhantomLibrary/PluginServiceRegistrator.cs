@@ -111,6 +111,8 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<IItemActionProvider, PhantomItemActionProvider>();
         serviceCollection.AddSingleton<IMaterialiser, Materialiser>();
         serviceCollection.AddHostedService<MaterialiseInFlightSweeper>();
+        // Re-verifies every materialised item's served source against the current validation policy.
+        serviceCollection.AddHostedService<MaterialisedSourceAuditor>();
         serviceCollection.AddSingleton<MaterialisationQueue>();
         serviceCollection.AddSingleton<IMaterialisationQueue>(sp => sp.GetRequiredService<MaterialisationQueue>());
         serviceCollection.AddHostedService(sp => sp.GetRequiredService<MaterialisationQueue>());

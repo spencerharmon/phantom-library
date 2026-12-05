@@ -39,7 +39,12 @@ public class PluginConfiguration : BasePluginConfiguration
     private int _indexerSearchBudgetMs;
     private int _prowlarrIndexerDiscoveryTtlMinutes;
     private int _indexerLateCollectorMaxConcurrent;
-    private string _sourceValidationPolicyVersion = "sv14-parser-audio-v1";
+    // Code-owned. Bump whenever source validation rules change (here or in gostream) so every
+    // cached verdict — including the source of an already-materialised item — is re-checked.
+    // sv15: gostream selects the requested film in multi-film packs and accepts 1-4 GB 1080p.
+    internal const string CurrentSourceValidationPolicyVersion = "sv15-movie-pack-title";
+
+    private string _sourceValidationPolicyVersion = CurrentSourceValidationPolicyVersion;
     private string _allowedVideoContainers = "mkv";
 
     /// <summary>
@@ -161,7 +166,7 @@ public class PluginConfiguration : BasePluginConfiguration
         BulkMaterialiseRunningStaleMinutes = 30;
         BulkMaterialiseWorkerCount = 2;
         BulkMaterialiseMaxAttempts = 5;
-        SourceValidationPolicyVersion = "sv14-parser-audio-v1";
+        SourceValidationPolicyVersion = CurrentSourceValidationPolicyVersion;
         GostreamHeavyConcurrency = 2;
         IndexerProbeTimeoutSeconds = 20;
         // ttfb-fast-indexer-early-return-enable-default (ROI Priority 9): shipped
@@ -902,12 +907,9 @@ public class PluginConfiguration : BasePluginConfiguration
     public string SourceValidationPolicyVersion
     {
         get => _sourceValidationPolicyVersion + "|containers:" + SourceValidationContainerPolicyToken;
-        set
-        {
-            var raw = string.IsNullOrWhiteSpace(value) ? "sv14-parser-audio-v1" : value.Trim();
-            var suffix = raw.IndexOf("|containers:", StringComparison.Ordinal);
-            _sourceValidationPolicyVersion = suffix >= 0 ? raw[..suffix] : raw;
-        }
+        // The saved XML carries the version it was written with; honouring it pinned installs to an
+        // old policy forever (sv14 survived every rule change). The version is code-owned.
+        set => _sourceValidationPolicyVersion = CurrentSourceValidationPolicyVersion;
     }
 
     /// <summary>Normalized container policy token appended to source-validation cache keys.</summary>

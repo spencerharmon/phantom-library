@@ -23,7 +23,7 @@ public sealed class PluginConfigurationTests
         Assert.Equal(2, cfg.GostreamHeavyConcurrency);
         Assert.Equal(string.Empty, cfg.GostreamToken);
         Assert.Equal("MKV", cfg.AllowedVideoContainers);
-        Assert.Equal("sv14-parser-audio-v1|containers:MKV", cfg.SourceValidationPolicyVersion);
+        Assert.Equal("sv15-movie-pack-title|containers:MKV", cfg.SourceValidationPolicyVersion);
     }
 
     [Fact]
@@ -56,7 +56,7 @@ public sealed class PluginConfigurationTests
         Assert.Equal(1, cfg.BulkMaterialiseRunningStaleMinutes);
         Assert.Equal(1, cfg.BulkMaterialiseWorkerCount);
         Assert.Equal(1, cfg.BulkMaterialiseMaxAttempts);
-        Assert.Equal("sv14-parser-audio-v1|containers:MKV,MP4", cfg.SourceValidationPolicyVersion);
+        Assert.Equal("sv15-movie-pack-title|containers:MKV,MP4", cfg.SourceValidationPolicyVersion);
         Assert.Equal(1, cfg.GostreamHeavyConcurrency);
         Assert.Equal("MKV,MP4", cfg.AllowedVideoContainers);
 
@@ -84,4 +84,14 @@ public sealed class PluginConfigurationTests
         Assert.Equal(20, cfg.BulkMaterialiseMaxAttempts);
         Assert.Equal(4, cfg.GostreamHeavyConcurrency);
     }
+
+    [Fact]
+    public void SourceValidationPolicyVersion_SavedOldVersionDoesNotPinPolicy()
+    {
+        // The saved XML carried sv14 and the setter honoured it, so a code-side policy bump never
+        // re-validated anything on an existing install (a materialised pack kept serving the wrong film).
+        var cfg = new PluginConfiguration { SourceValidationPolicyVersion = "sv14-parser-audio-v1|containers:MKV" };
+        Assert.Equal(PluginConfiguration.CurrentSourceValidationPolicyVersion + "|containers:MKV", cfg.SourceValidationPolicyVersion);
+    }
+
 }

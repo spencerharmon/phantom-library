@@ -1456,7 +1456,7 @@ public sealed class Materialiser : IMaterialiser
     }
 
     private static bool IsHardValidationReason(string reason)
-        => reason is "target_episode_not_found" or "no_valid_files" or "container_not_allowed" or "no_english_audio" or "no_main_english_audio" or "audio_probe_unsupported_format" or "series_year_mismatch";
+        => reason is "target_episode_not_found" or "target_movie_not_found" or "no_valid_files" or "container_not_allowed" or "no_english_audio" or "no_main_english_audio" or "audio_probe_unsupported_format" or "series_year_mismatch";
 
     private static string NormalizeValidationStatus(string? status)
     {
@@ -1628,6 +1628,108 @@ public sealed class Materialiser : IMaterialiser
             last);
     }
 
+    // gostream names materialised files <title>_<last 8 hex of the info hash>.<ext>.
+    private static readonly System.Text.RegularExpressions.Regex FuseHashSuffix = new(
+        @"_([0-9a-fA-F]{8})\.[A-Za-z0-9]+$",
+        System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <inheritdoc />
+    public async Task<MaterialisedSourceVerdict> ReverifyMaterialisedSourceAsync(MaterialisedStateRow row, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        var match = FuseHashSuffix.Match(row.FusePath ?? string.Empty);
+        if (!match.Success)
+        {
+            return MaterialisedSourceVerdict.Unknown;
+        }
+
+        var hashSuffix = match.Groups[1].Value;
+        int? season = row.Type == "episode" ? row.Season : null;
+        int? episode = row.Type == "episode" ? row.Episode : null;
+        var cfg = _configProvider();
+        var rows = await _db.ListSourceCandidatesAsync(
+            row.TmdbId, row.Type, row.Season, row.Episode, cfg.SourcePickerPreset, includeExpired: true, ct).ConfigureAwait(false);
+        var served = rows.FirstOrDefault(r => !string.IsNullOrWhiteSpace(r.Magnet)
+            && r.InfoHash is not null
+            && r.InfoHash.EndsWith(hashSuffix, StringComparison.OrdinalIgnoreCase));
+        if (served is null)
+        {
+            _logger.LogWarning(
+                "Materialised {Type}/{Tmdb} s{Season}e{Episode} is served from {Path} but no source candidate matches hash *{Hash}; cannot re-verify",
+                row.Type, row.TmdbId, season, episode, row.FusePath, hashSuffix);
+            return MaterialisedSourceVerdict.Unknown;
+        }
+
+        if (string.Equals(served.ValidationStatus, "valid", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(served.ValidationPolicyVersion, cfg.SourceValidationPolicyVersion, StringComparison.Ordinal))
+        {
+            return MaterialisedSourceVerdict.Kept;
+        }
+
+        string? reason;
+        if (string.Equals(served.ValidationStatus, "invalid", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(served.ValidationPolicyVersion, cfg.SourceValidationPolicyVersion, StringComparison.Ordinal))
+        {
+            reason = served.ValidationReason;
+        }
+        else
+        {
+            var metadataType = row.Type == "movie" ? "movie" : "series";
+            var meta = await _db.GetTmdbMetadataAsync(row.TmdbId, metadataType, ct).ConfigureAwait(false);
+            if (meta is null || string.IsNullOrEmpty(meta.Title) || !meta.Year.HasValue)
+            {
+                return MaterialisedSourceVerdict.Unknown;
+            }
+
+            var imdb = await _externalIds.GetImdbIdAsync(row.TmdbId, row.Type == "episode" ? "series" : "movie", ct).ConfigureAwait(false);
+            var magnet = new MagnetCandidate(served.Magnet, served.InfoHash!, served.Size ?? 0, served.Seeders ?? 0, served.Indexer)
+            {
+                Title = served.Title,
+            };
+            var candidate = BuildCandidateRequest(meta, row.Type, row.TmdbId, imdb, season, episode, magnet, cfg, fromCache: false, rank: served.Rank, sourceRow: served);
+            var validation = await ValidateOneCandidateAsync(candidate, row.TmdbId, row.Type, season, episode, imdb, cfg, ct).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(validation.SessionId))
+            {
+                await ReleaseCandidateLeasesAsync(
+                    new[] { candidate with { Request = candidate.Request with { ValidationSessionId = validation.SessionId } } },
+                    ct).ConfigureAwait(false);
+            }
+
+            if (string.Equals(validation.Result.Status, "valid", StringComparison.OrdinalIgnoreCase))
+            {
+                return MaterialisedSourceVerdict.Kept;
+            }
+
+            if (!string.Equals(validation.Result.Status, "invalid", StringComparison.OrdinalIgnoreCase))
+            {
+                return MaterialisedSourceVerdict.Unknown;
+            }
+
+            reason = validation.Result.Reason;
+        }
+
+        _logger.LogError(
+            "Materialised {Type}/{Tmdb} s{Season}e{Episode} is served from a source that fails the current policy ({Reason}): {Title} ({Hash}); re-materialising from the best valid candidate",
+            row.Type, row.TmdbId, season, episode, reason, served.Title, served.InfoHash);
+        Diagnostics.PhantomFlowMetrics.RecordMaterialisedSourceReverify("rejected", reason ?? "unknown");
+        await _db.DeleteMaterialisedStateAsync(row.TmdbId, row.Type, row.Season, row.Episode, ct).ConfigureAwait(false);
+        var outcome = await MaterialiseAsync(row.TmdbId, row.Type, season, episode, MaterialiseTrigger.Manual, ct).ConfigureAwait(false);
+        if (outcome.Status == MaterialisationStatus.Success || outcome.Status == MaterialisationStatus.Duplicate)
+        {
+            _logger.LogWarning(
+                "Materialised {Type}/{Tmdb} s{Season}e{Episode} replaced: now {Path}",
+                row.Type, row.TmdbId, season, episode, outcome.FusePath);
+            Diagnostics.PhantomFlowMetrics.RecordMaterialisedSourceReverify("replaced", reason ?? "unknown");
+            return MaterialisedSourceVerdict.Replaced;
+        }
+
+        _logger.LogError(
+            "Materialised {Type}/{Tmdb} s{Season}e{Episode}: rejected source removed but no replacement could be materialised ({Status}: {Error})",
+            row.Type, row.TmdbId, season, episode, outcome.Status, outcome.Error);
+        Diagnostics.PhantomFlowMetrics.RecordMaterialisedSourceReverify("replace_failed", reason ?? "unknown");
+        return MaterialisedSourceVerdict.ReplaceFailed;
+    }
+
     private async Task ReleaseCandidateLeasesAsync(IReadOnlyList<CandidateAddRequest> candidates, CancellationToken ct)
     {
         foreach (var candidate in candidates)
@@ -1690,7 +1792,9 @@ public sealed class Materialiser : IMaterialiser
     private static string CandidateRejectReason(GostreamNoValidFilesException ex)
         => ex.Message.Contains("target_episode_not_found", StringComparison.OrdinalIgnoreCase)
             ? "target_episode_not_found"
-            : "no_valid_files";
+            : ex.Message.Contains("target_movie_not_found", StringComparison.OrdinalIgnoreCase)
+                ? "target_movie_not_found"
+                : "no_valid_files";
 
     private async Task MarkCandidateFailedAsync(
         CandidateAddRequest candidate,
