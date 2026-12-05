@@ -327,7 +327,11 @@ public sealed class Materialiser : IMaterialiser
             var marker = await _db.IsMarkedUnavailableAsync(unavailKey, ct).ConfigureAwait(false);
             if (marker.HasValue)
             {
-                return MaterialisationOutcome.ErrorResult(
+                // Typed Unavailable (not an untyped Error): a negative-cache skip is a
+                // known availability verdict, not a host fault. The marker is read only —
+                // never extended, rewritten or cleared here, so TTL/backoff semantics are
+                // unchanged (playback-outcome-unavailable-marker-cause-001).
+                return MaterialisationOutcome.UnavailableResult(
                     $"Marked unavailable until {marker.Value:O}; skipping {type}/{tmdbId} s{season} e{episode}");
             }
 

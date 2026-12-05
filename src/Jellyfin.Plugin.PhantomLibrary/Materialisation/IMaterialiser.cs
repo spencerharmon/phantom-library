@@ -48,6 +48,23 @@ public sealed record MaterialisationOutcome
         Status = MaterialisationStatus.AlreadyInProgress,
     };
 
+    /// <summary>
+    /// A typed "known unavailable" outcome: the item is negative-cached by a
+    /// live <c>unavailable_marker</c> (a prior materialise found no usable
+    /// source), so this attempt was skipped without searching. Distinct from
+    /// <see cref="ErrorResult"/> so consumers classify it structurally — the
+    /// playback-outcome metric records <c>availability_abstain</c> (never the
+    /// catch-all <c>plugin_host_error</c>), the API answers 422, and the item
+    /// action reports code <c>unavailable</c>. <paramref name="message"/> keeps
+    /// the human-readable reason (including the marker expiry).
+    /// </summary>
+    public static MaterialisationOutcome UnavailableResult(string message)
+        => new()
+        {
+            Status = MaterialisationStatus.Unavailable,
+            Error = message,
+        };
+
     public static MaterialisationOutcome ErrorResult(string message)
         => new()
         {

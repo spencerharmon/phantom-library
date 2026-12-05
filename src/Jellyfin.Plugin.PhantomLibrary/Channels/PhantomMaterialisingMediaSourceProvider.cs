@@ -352,6 +352,9 @@ public sealed class PhantomMaterialisingMediaSourceProvider : IMediaSourceProvid
     /// <c>availability_abstain</c>; a resolved-but-unfetchable candidate is
     /// <c>magnet_dead_stale</c>; a gostream register failure is
     /// <c>gostream_register_fail</c>; anything else is <c>plugin_host_error</c>.
+    /// A typed <see cref="MaterialisationStatus.Unavailable"/> outcome (the
+    /// unavailable-marker negative-cache gate) maps to <c>availability_abstain</c>
+    /// from its Status alone, before any message matching.
     /// </summary>
     private static string ClassifyMaterialiseFailure(MaterialisationOutcome outcome)
     {
