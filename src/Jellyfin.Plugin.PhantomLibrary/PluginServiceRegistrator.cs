@@ -199,6 +199,7 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
 
         // Scheduled tasks.
         serviceCollection.AddSingleton<IScheduledTask, DiscoveryRefreshTask>();
+        serviceCollection.AddSingleton<IScheduledTask, MaterialisedFilesTask>();
 
         // P5 baseline metrics: OTLP exporter for the user-facing browse-flow
         // latency histograms. Endpoint resolved from config/env (never baked).

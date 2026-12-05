@@ -577,6 +577,7 @@ public sealed class PhantomMoviesChannel
                 {
                     var state = await _db.GetMaterialisedStateAsync(
                         parsed.TmdbId!.Value, "movie", -1, -1, cancellationToken).ConfigureAwait(false);
+                    state = await Materialisation.MaterialisedFileState.CheckAsync(_db, state, _logger, "access", cancellationToken).ConfigureAwait(false);
                     if (state is not null)
                     {
                         var path = GostreamPathResolver.ResolveMoviePath(state.FusePath);

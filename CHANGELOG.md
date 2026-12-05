@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Materialised file recovery (0.5.7.64)
+- PlaybackInfo, native-open and materialisation lookups now correct a missing
+  movie/episode registration rather than leave a lying `materialised_state` row.
+  Native clients transparently materialise again on open; stable item IDs,
+  favourites and resume positions are preserved. A startup/five-minute scheduled
+  reconcile also corrects lost files independently of idle eviction, invalidating
+  channel/media-info caches. Corrections log the binding and emit
+  `phantom_materialised_file_corrections_total{type,origin}`. No schema change.
+
 ### Added
 - Catalogue-loss observability. Every Phantom channel item Jellyfin removes is
   counted (`phantom_catalogue_items_removed_total{type}`); when removals in a

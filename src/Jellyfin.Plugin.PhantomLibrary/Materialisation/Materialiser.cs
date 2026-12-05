@@ -260,26 +260,9 @@ public sealed class Materialiser : IMaterialiser
 
         var existingState = await _db.GetMaterialisedStateAsync(tmdbId, type, sSentinel, eSentinel, ct)
             .ConfigureAwait(false);
+        existingState = await MaterialisedFileState.CheckAsync(_db, existingState, _logger, "materialise", ct).ConfigureAwait(false);
         if (existingState is not null)
-        {
-            var existingPath = type == "movie"
-                ? GostreamPathResolver.ResolveMoviePath(existingState.FusePath)
-                : GostreamPathResolver.ResolveEpisodePath(existingState.FusePath);
-            if (File.Exists(existingPath))
-            {
-                return MaterialisationOutcome.Duplicate;
-            }
-
-            _logger.LogWarning(
-                "Materialised state for {Type}/{Tmdb} (s={Season} e={Episode}) points at missing file {Path}; re-materialising",
-                type,
-                tmdbId,
-                season,
-                episode,
-                existingPath);
-            await _db.DeleteMaterialisedStateAsync(tmdbId, type, sSentinel, eSentinel, ct)
-                .ConfigureAwait(false);
-        }
+            return MaterialisationOutcome.Duplicate;
 
         // Steal-if-stale: a claim older than MaterialiseInFlightStaleMinutes
         // can only be a leaked row from a hard-killed materialise (its

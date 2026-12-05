@@ -5076,6 +5076,33 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
         }
     }
 
+    /// <summary>Correct only the observed binding, not a sibling's replacement.</summary>
+    public async Task<int> DeleteMaterialisedStateIfMatchesAsync(MaterialisedStateRow row, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenAsync(ct).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"DELETE FROM materialised_state
+                WHERE tmdb_id=@tmdb AND type=@type AND season=@season AND episode=@episode
+                  AND stub_path=@stub AND fuse_path=@fuse AND materialised_at=@at;";
+            cmd.AddWithValue("@tmdb", row.TmdbId);
+            cmd.AddWithValue("@type", row.Type);
+            cmd.AddWithValue("@season", row.Season);
+            cmd.AddWithValue("@episode", row.Episode);
+            cmd.AddWithValue("@stub", row.StubPath);
+            cmd.AddWithValue("@fuse", row.FusePath);
+            cmd.AddWithValue("@at", row.MaterialisedAt.ToUnixTimeSeconds());
+            return await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
     public async Task<int> CountOtherMaterialisedReferencesAsync(
         int tmdbId,
         string type,
