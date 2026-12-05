@@ -144,6 +144,10 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
         {
             c.Timeout = TimeSpan.FromSeconds(90);
         });
+        // p05-baseitem-writeback: bounded keyset reader over Jellyfin's own BaseItems
+        // (IDbContextFactory<JellyfinDbContext> is registered by the server) feeding the
+        // worker's resumable full-catalogue Peers score sweep.
+        serviceCollection.AddSingleton<Swarm.IChannelScorePager, Swarm.JellyfinChannelScorePager>();
         serviceCollection.AddHostedService<SwarmHealthWorker>();
 
         // Catalogue-loss observability (2026-12-05): count/log Phantom items Jellyfin removes
