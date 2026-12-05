@@ -127,6 +127,18 @@ public sealed class PhantomMaterialisingMediaSourceProvider : IMediaSourceProvid
             return Array.Empty<MediaSourceInfo>();
         }
 
+        // Validate before static-source/cache short circuits: PlaybackInfo itself
+        // must correct a lost registration even if the client never opens it.
+        MaterialisedStateRow? liveState = null;
+        if (parsed.Kind is ChannelItemId.KindMovie or ChannelItemId.KindEpisode)
+        {
+            var movie = parsed.Kind == ChannelItemId.KindMovie;
+            var stored = await _db.GetMaterialisedStateAsync(parsed.TmdbId!.Value, movie ? "movie" : "episode",
+                movie ? ChannelItemId.Sentinel : parsed.Season!.Value,
+                movie ? ChannelItemId.Sentinel : parsed.Episode!.Value, cancellationToken).ConfigureAwait(false);
+            liveState = await MaterialisedFileState.CheckAsync(_db, stored, _logger, "access", cancellationToken).ConfigureAwait(false);
+        }
+
         // Static ChannelItemInfo.MediaSources already carry the prefixed
         // Phantom opener. Do not add the same opener again via dynamic
         // provider fanout.
@@ -152,20 +164,14 @@ public sealed class PhantomMaterialisingMediaSourceProvider : IMediaSourceProvid
         {
             case ChannelItemId.KindMovie:
                 {
-                    var state = await _db.GetMaterialisedStateAsync(
-                        parsed.TmdbId!.Value, "movie", ChannelItemId.Sentinel, ChannelItemId.Sentinel, cancellationToken)
-                        .ConfigureAwait(false);
-                    return state is null || !File.Exists(GostreamPathResolver.ResolveMoviePath(state.FusePath))
+                    return liveState is null
                         ? new[] { CreateOpeningMediaSource(parsed, prefixedToken: false) }
                         : Array.Empty<MediaSourceInfo>();
                 }
 
             case ChannelItemId.KindEpisode:
                 {
-                    var state = await _db.GetMaterialisedStateAsync(
-                        parsed.TmdbId!.Value, "episode", parsed.Season!.Value, parsed.Episode!.Value, cancellationToken)
-                        .ConfigureAwait(false);
-                    return state is null || !File.Exists(GostreamPathResolver.ResolveEpisodePath(state.FusePath))
+                    return liveState is null
                         ? new[] { CreateOpeningMediaSource(parsed, prefixedToken: false) }
                         : Array.Empty<MediaSourceInfo>();
                 }
@@ -278,23 +284,7 @@ public sealed class PhantomMaterialisingMediaSourceProvider : IMediaSourceProvid
     {
         _ = flowTag;
         _ = itemTypeTag;
-        if (existing is not null)
-        {
-            var existingPath = ResolveMaterialisedPath(type, existing);
-            if (!File.Exists(existingPath))
-            {
-                _logger.LogWarning(
-                    "Phantom materialised_state for {Type}/{Tmdb} s{Season}e{Episode} points at missing file {Path}; re-materialising",
-                    type,
-                    parsed.TmdbId,
-                    season,
-                    episode,
-                    existingPath);
-                await _db.DeleteMaterialisedStateAsync(parsed.TmdbId!.Value, type, seasonKey, episodeKey, cancellationToken)
-                    .ConfigureAwait(false);
-                existing = null;
-            }
-        }
+        existing = await MaterialisedFileState.CheckAsync(_db, existing, _logger, "open", cancellationToken).ConfigureAwait(false);
 
         if (existing is null)
         {

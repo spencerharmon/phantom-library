@@ -235,6 +235,29 @@ public class PhantomMaterialisingMediaSourceProviderTests : IDisposable
         Assert.Equal(2, call);
     }
 
+    [Theory]
+    [InlineData("movie", "movie_9951", -1, -1)]
+    [InlineData("episode", "episode_9951_s01e02", 1, 2)]
+    public async Task GetMediaSources_MissingFile_CorrectsStateBeforeReturningOpener(
+        string type, string externalId, int season, int episode)
+    {
+        var path = Path.Combine(_root, "lost.mkv");
+        await File.WriteAllTextAsync(path, "media");
+        await _db.InsertMaterialisedStateAsync(9951, type, season, episode, "/stub", path, CancellationToken.None);
+        File.Delete(path);
+        var mock = new Mock<MediaBrowser.Controller.Entities.BaseItem>();
+        mock.SetupGet(i => i.SourceType).Returns(MediaBrowser.Controller.Entities.SourceType.Channel);
+        var item = mock.Object;
+        item.ExternalId = externalId;
+        item.ChannelId = ChannelIds.For(type == "movie" ? ChannelStateProvider.KindMovies : ChannelStateProvider.KindShows);
+        item.Path = path;
+
+        var sources = await CreateProvider().GetMediaSources(item, CancellationToken.None);
+
+        Assert.True(Assert.Single(sources).RequiresOpening);
+        Assert.Null(await _db.GetMaterialisedStateAsync(9951, type, season, episode, CancellationToken.None));
+    }
+
     private PhantomMaterialisingMediaSourceProvider CreateProvider()
     {
         var materialiser = new Mock<IMaterialiser>(MockBehavior.Strict);

@@ -243,6 +243,9 @@ def materialise(item, kind, channel, folder=None):
     expected = "movie_99000001" if kind == "movie" else "episode_99100001_s01e01"
     assert row[0] == expected and row[1] == real["Path"] and row[2] > 0, row
     print("PERSISTED", row, flush=True)
+    if os.environ.get("PHANTOM_RETENTION") == "1":
+        from materialised_retention import verify
+        verify(sys.modules[__name__], item, kind, channel, folder, real, where)
     if os.environ.get("PHANTOM_P14") == "1":
         # Read the authoritative endpoint after native-open, then exercise the
         # actual injected asset in a real browser using Jellyfin's own player.

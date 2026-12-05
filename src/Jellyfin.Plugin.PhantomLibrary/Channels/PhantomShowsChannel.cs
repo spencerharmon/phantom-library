@@ -295,6 +295,7 @@ public sealed partial class PhantomShowsChannel
             parsed.TmdbId!.Value, "episode", parsed.Season!.Value, parsed.Episode!.Value,
             cancellationToken).ConfigureAwait(false);
 
+        state = await Materialisation.MaterialisedFileState.CheckAsync(_db, state, _logger, "access", cancellationToken).ConfigureAwait(false);
         if (state is null)
         {
             return Array.Empty<MediaSourceInfo>();
