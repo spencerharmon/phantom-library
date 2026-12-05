@@ -6,6 +6,8 @@ import math
 import os
 from pathlib import Path
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -78,6 +80,9 @@ class Handler(live.http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         row = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if row.get("appProfileId") != 7:  # Prowlarr's validation: an app profile is required
+            self.reply([{"propertyName": "AppProfileId"}], 400)
+            return
         row["id"] = 19
         self.server.rows.append(row)
         self.server.posts += 1
@@ -123,6 +128,8 @@ class Handler(live.http.server.BaseHTTPRequestHandler):
         elif p.path == "/api/v1/indexer/schema":
             self.reply([{"name": name, "implementation": "Torznab", "fields": [{"name": "baseUrl"},
                          {"name": "apiPath"}, {"name": "apiKey"}]} for name in ("Other Provider", "Generic Torznab")])
+        elif p.path == "/api/v1/appprofile":
+            self.reply([{"id": 7, "name": "Standard"}])
         elif p.path == "/api/v1/indexer":
             self.reply(f.rows)
         elif p.path == "/api/v1/indexer/19":
@@ -223,7 +230,7 @@ class HarnessTests(unittest.TestCase):
 
     def test_no_discovery_and_slow_p95_refused_with_cleanup(self):
         self.fixture.search_mode = "no-fault"
-        with patch.object(live.time, "monotonic", side_effect=[0, 0, 91]):
+        with patch.object(live.time, "monotonic", side_effect=[0, 0, 151]):
             with self.assertRaisesRegex(live.Failure, "fault never reached"):
                 live.search(self.fixture.config, {})
         self.assertEqual([], self.fixture.rows)
@@ -268,6 +275,10 @@ class HarnessTests(unittest.TestCase):
     def test_fault_really_never_answers_and_detects_disconnect(self):
         with live.fault_listener(self.fixture.config) as (fault, url):
             self.assertIn(b"<caps>", urllib.request.urlopen(url + "/api?t=caps", timeout=1).read())
+            # Pre-arm connection test gets a non-empty, well-formed feed (Prowlarr rejects empty).
+            feed = urllib.request.urlopen(url + "/api?t=search", timeout=1).read()
+            self.assertEqual(1, feed.count(b"<item>"))
+            self.assertIn(b"magnet:?xt=urn:btih:", feed)
             fault.armed = True
             parsed = urllib.parse.urlsplit(url)
             conn = socket.create_connection((parsed.hostname, parsed.port))
@@ -295,6 +306,56 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(0o600, evidence.stat().st_mode & 0o777)
             with self.assertRaises(FileExistsError):
                 live.main(args)
+
+    def test_mimir_service_is_reached_through_owned_port_forward(self):
+        port = self.fixture.server_port
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "kubectl.log"
+            fake = Path(tmp) / "kubectl"
+            # Real executable double: prints kubectl's readiness line for the fixture port
+            # and stays alive until the harness terminates its process group.
+            fake.write_text(f"#!{sys.executable}\nimport sys, time\n"
+                            f"open({str(log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                            f"print('Forwarding from 127.0.0.1:{port} -> 8080', flush=True)\n"
+                            "time.sleep(60)\n")
+            fake.chmod(0o755)
+            config = dict(self.fixture.config)
+            del config["mimir_url"]
+            config["mimir_service"] = {"namespace": "monitoring", "service": "mimir", "port": 8080, "path": ""}
+            report = {}
+            with patch.dict(os.environ, {"PATH": f"{tmp}:{os.environ['PATH']}"}):
+                live.history(config, report)
+            self.assertEqual(1 / 12, report["playback"]["post"]["share"])
+            args = log.read_text()
+            self.assertIn("-n monitoring port-forward --address 127.0.0.1 svc/mimir :8080", args)
+            for bad in ({"namespace": "monitoring", "service": "mimir", "port": "8080"},
+                        {"namespace": "monitoring", "service": "mimir", "port": 8080, "path": "/x?y"}):
+                with self.subTest(bad=bad), self.assertRaisesRegex(live.Failure, "invalid mimir_service"):
+                    live.history(dict(config, mimir_service=bad), {})
+        with self.assertRaisesRegex(live.Failure, "exactly one of mimir_url"):
+            live.history(dict(self.fixture.config, mimir_service={"namespace": "m"}), {})
+
+    def test_config_is_required_no_shared_fallback(self):
+        with self.assertRaisesRegex(live.Failure, "isolated indexer rig"):
+            live.configuration(None)
+
+    def test_discovery_warmup_is_bounded(self):
+        for bad in (10, 601):
+            with self.subTest(bad=bad), self.assertRaisesRegex(live.Failure, "discovery_warmup_seconds"):
+                live.search(dict(self.fixture.config, discovery_warmup_seconds=bad), {})
+        self.assertEqual([], self.fixture.rows)
+
+    def test_wrapper_with_config_runs_harness_not_launcher(self):
+        wrapper = Path(__file__).resolve().parent / "p13-source-search-live.test.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text(json.dumps(self.fixture.config))
+            out = Path(tmp) / "evidence.json"
+            proc = subprocess.run([str(wrapper), "--history-only", "--output", str(out)], capture_output=True,
+                                  text=True, timeout=60, env={**os.environ, "P13_CONFIG": str(cfg)})
+            self.assertEqual(1, proc.returncode)
+            self.assertIn("history-only is diagnostic", proc.stdout)
+            self.assertFalse(json.loads(out.read_text())["accepted"])
 
     def test_redirect_rejected(self):
         with self.assertRaisesRegex(live.Failure, "redirect refused"):

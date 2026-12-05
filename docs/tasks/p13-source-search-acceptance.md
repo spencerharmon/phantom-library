@@ -1,29 +1,32 @@
 # P13 source-search live acceptance
 
-**Status: harness implemented; live acceptance not established.** This is not a
+**Status: harness implemented and the live fault-search leg passes on the isolated rig; the post-delivery 24h Mimir window gates acceptance.** This is not a
 plugin change, image build, production flip, or a claim that the HTTP fixtures
 measure a deployed Jellyfin. The owning task must remain open until the real
 fault run AND post-delivery telemetry pass.
 
 ## Entrypoints
 
-- `scripts/tests/p13-source-search-live.test.sh` is the **live** DoD. It executes
-  `tools/rig-scenarios/p13-source-search-live.py`; there is no offline/pass switch.
+- `scripts/tests/p13-source-search-live.test.sh` is the **live** DoD. With no
+  `P13_CONFIG`/`--config` it acquires the isolated rig
+  (`tools/ci/p13-isolated-indexer-rig -- python3 -B tools/rig-scenarios/p13-source-search-live.py`,
+  see [p13-isolated-indexer-rig.md](p13-isolated-indexer-rig.md)): owned disposable
+  Prowlarr bound only to the CD-verified INACTIVE colour, restored/deleted after.
+  With `P13_CONFIG`/`--config` it runs the harness directly (the launcher's callback).
+  There is no offline/pass switch.
 - `python3 -B -m unittest discover -s scripts/tests -p test_p13_source_search_live.py -v`
   tests the harness with real local HTTP servers/sockets, not a Jellyfin instance.
-  Run on the task branch with:
-  `beehive submodule worktree exec phantom-library bee-p13-source-search-acceptance -- python3 -B -m unittest discover -s scripts/tests -p test_p13_source_search_live.py -v`.
 - `--history-only` queries real Mimir without mutating a rig, but **always exits
   nonzero**, even if history passes. Never use it as the DoD.
 
 ## Runtime input / safety
 
-Supply a JSON file using `--config` or `P13_CONFIG`. With neither, the harness
-uses kubectl to read **exactly one** Secret carrying label
-`acceptance.phantom-library/config=p13-source-search` and key `config.json`.
-There are no baked deployment addresses or credentials and no host-local runner
-config reads. The live rig launcher owns provisioning this input and the safe
-execution environment. Do not commit secrets or install a partial config Secret.
+The harness itself requires `--config`/`P13_CONFIG` (no shared/production
+fallback). For the no-argument Check the rig launcher writes it: launcher-owned
+keys (Jellyfin/Prowlarr/fault/identity) come from the rig, the rest from the
+`acceptance` block of the labelled rig site Secret
+(`acceptance.phantom-library/config=p13-isolated-indexer-rig`, key `site.json`).
+No deployment addresses or credentials are baked into source.
 
 Required fields:
 
@@ -35,10 +38,13 @@ Required fields:
 | `prowlarr_url`, `prowlarr_internal_url`, `prowlarr_token` | Dedicated rig Prowlarr API (runner reach), URL effective in plugin, and key |
 | `fault_bind_host`, `fault_advertise_host` | Local listener interface and IPv4/DNS name reachable from the rig's Prowlarr |
 | `movie_external_id`, `episode_external_id` | Real metadata-backed `movie_<tmdb>` / `episode_<tmdb>_s<NN>e<NN>` items |
-| `mimir_url`, `metric_job` | Prometheus-compatible API base (including its path prefix), dashboard job label |
+| `mimir_url` XOR `mimir_service` | Prometheus API base (incl. path prefix), or `{namespace, service, port, path}` reached via an owned `kubectl port-forward` (in-cluster DNS is not routable from the runner) |
+| `metric_job` | Dashboard job label |
 | `loaded_at` | Unix second of a verified CD load containing **all reviewed P13 leaves**; not merely image publication time |
 
-Optional: `mimir_headers` (auth/tenant headers), `fault_port` (default ephemeral),
+Optional: `mimir_headers` (auth/tenant headers), `kube_context`,
+`discovery_warmup_seconds` (30–600, default 150: one rig 1-min discovery TTL plus
+a budget-bounded refresh), `fault_port` (default ephemeral),
 `samples_per_type` (20–100, default 20), `post_end` (explicit evaluation second;
 must be <=now and no more than 120 seconds old). Normally omit `post_end` so
 unattended runs cannot replay a formerly passing window. `loaded_at` is the first
@@ -56,30 +62,28 @@ changes while running. The harness additionally rechecks effective settings,
 version and server identity after searches. It never changes Jellyfin settings
 or restarts/repins either color itself.
 
-**Missing prerequisite at implementation time:** the existing live acceptance
-rig uses the shared production Prowlarr. A disposable dedicated Prowlarr/launcher
-is needed before this check can safely run there. Do not bypass the safety check,
-register a fault on the shared service, or replace real fast upstreams with fake
-candidates to obtain live acceptance. The launcher should temporarily bind only
-the inactive plugin to its owned Prowlarr, restore with concurrency checks, and
-clean up all owned resources. Delivery stays on the existing CI/deploy-inactive
+The previously missing isolated rig is now `tools/ci/p13-isolated-indexer-rig`;
+never bypass it, register a fault on the shared Prowlarr, or replace real
+upstreams with fake candidates. Delivery stays on the existing CI/deploy-inactive
 path; production cutover remains separately authorized.
 
 ## Measurement
 
 1. Verify loaded plugin, expected identity and dedicated indexer boundary.
-2. Start an owned HTTP Torznab listener. Capabilities respond; registration
-   searches return empty RSS only before arming. Select Prowlarr's real **Generic
+2. Start an owned HTTP Torznab listener. Capabilities respond; before arming,
+   searches return one well-formed release (Prowlarr's save-time connection test
+   runs even with `forceSave` and rejects an empty feed; the rig's single app
+   profile is required, else HTTP 400). Never served once armed. Select Prowlarr's real **Generic
    Torznab** schema (other Torznab providers also appear in `/indexer/schema`),
    register a uniquely named enabled torrent indexer and verify it was saved.
 3. Arm the listener: search connections receive **no HTTP response at all**.
    Track requests and open sockets; detect disconnects so a closed/timed-out
    connection is not falsely recorded as still hung.
-4. Warm directory discovery for at most 90 seconds. A refresh request must
+4. Warm directory discovery for at most `discovery_warmup_seconds` (150). A refresh request must
    actually reach the fault listener, not merely discover an enabled row.
-   Discovery TTL defaults to 15 minutes: provision/register before exposing the
-   fresh rig directory, or arrange a safe rig refresh; this harness never erases
-   shared health state or silently changes the latency configuration.
+   The rig owns the inactive discovery TTL (1 min), so a directory populated by
+   background searches before registration expires within the warmup; this
+   harness never erases shared health state or changes the latency budget.
 5. Interleave 20 movie and 20 episode **user API** requests to
    `GET /Plugins/PhantomLibrary/Items/{externalId}/Sources?refresh=true`.
    Time the full HTTP/JSON response with a monotonic clock. Every response must

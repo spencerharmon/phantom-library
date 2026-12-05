@@ -6,7 +6,6 @@ The fault listener must be reachable from a DEDICATED rig Prowlarr. It never
 changes plugin settings, restarts a server, or touches a production indexer.
 """
 import argparse
-import base64
 import contextlib
 import datetime as dt
 import http.server
@@ -116,8 +115,51 @@ def scalar(api, query, at, report, name):
     return finite(rows[0]["value"][1])
 
 
+@contextlib.contextmanager
+def mimir_endpoint(config):
+    """Yield the Prometheus API base. ``mimir_url`` is used as-is; ``mimir_service``
+    ({namespace, service, port, path}) is reached through an owned kubectl
+    port-forward (in-cluster Service DNS is not routable from the runner)."""
+    url, svc = config.get("mimir_url"), config.get("mimir_service")
+    require(bool(url) != bool(svc), "exactly one of mimir_url / mimir_service is required")
+    if url:
+        yield url
+        return
+    require(isinstance(svc, dict) and all(isinstance(svc.get(k), str) and svc[k] for k in ("namespace", "service"))
+            and type(svc.get("port")) is int and 0 < svc["port"] < 65536, "invalid mimir_service")
+    path = svc.get("path", "")
+    require(path == "" or re.fullmatch(r"(/[A-Za-z0-9._\-]+)+", path), "invalid mimir_service path")
+    cmd = ["kubectl", "--request-timeout=20s"] + (["--context", config["kube_context"]] if config.get("kube_context") else [])
+    cmd += ["-n", svc["namespace"], "port-forward", "--address", "127.0.0.1", "svc/" + svc["service"], f":{svc['port']}"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        port, deadline = None, time.monotonic() + 30
+        while port is None and time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                require(proc.poll() is None, "Mimir port-forward exited before it was ready")
+                continue
+            found = re.search(r"127\.0\.0\.1:(\d+) ->", line)
+            port = int(found.group(1)) if found else None
+        require(port, "Mimir port-forward did not start")
+        threading.Thread(target=proc.stdout.read, daemon=True).start()
+        yield f"http://127.0.0.1:{port}{path}"
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=10)
+        proc.stdout.close()
+        proc.stderr.close()
+
+
 def history(config, report, now=None):
     """Same job-wide ratio/window as phantom-library-live; NOT causal attribution."""
+    with mimir_endpoint(config) as url:
+        return _history(config, report, url, now)
+
+
+def _history(config, report, mimir_url, now=None):
     now = int(time.time()) if now is None else now
     end = int(config.get("post_end", now))
     loaded = int(config["loaded_at"])
@@ -126,7 +168,7 @@ def history(config, report, now=None):
     job = config["metric_job"]
     require(isinstance(job, str) and job, "metric_job is required")
     selector = "job=" + json.dumps(job)
-    api = API(config["mimir_url"], config.get("mimir_headers"))
+    api = API(mimir_url, config.get("mimir_headers"))
     report["windows"] = {"baseline": [stamp(BASELINE_END - WINDOW), stamp(BASELINE_END)],
                          "post": [stamp(end - WINDOW), stamp(end)], "loaded_at": stamp(loaded)}
     values = {}
@@ -194,7 +236,17 @@ CAPS = b'''<?xml version="1.0" encoding="UTF-8"?>
 <tv-search available="yes" supportedParams="q,season,ep"/>
 <movie-search available="yes" supportedParams="q,imdbid"/></searching>
 <categories><category id="2000" name="Movies"/><category id="5000" name="TV"/></categories></caps>'''
-EMPTY = b'<?xml version="1.0"?><rss version="2.0"><channel><title>P13 fault rig</title></channel></rss>'
+# Pre-arm registration answer. Prowlarr's Torznab connection test (run even with
+# forceSave) rejects an empty feed, so registration sees one well-formed release.
+# It is never served once armed, so it can never become a measured candidate.
+REGISTRATION = (b'<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" '
+                b'xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><title>P13 fault rig</title>'
+                b'<item><title>P13 fault rig registration probe 2026 1080p</title>'
+                b'<guid>p13-fault-rig-registration</guid><pubDate>Thu, 26 Nov 2026 00:00:00 +0000</pubDate>'
+                b'<size>1048576</size><link>magnet:?xt=urn:btih:00000000000000000000000000000000000000f1</link>'
+                b'<enclosure url="magnet:?xt=urn:btih:00000000000000000000000000000000000000f1" length="1048576" '
+                b'type="application/x-bittorrent"/><torznab:attr name="seeders" value="1"/>'
+                b'<torznab:attr name="category" value="2000"/></item></channel></rss>')
 
 
 class FaultServer(http.server.ThreadingHTTPServer):
@@ -249,7 +301,7 @@ class FaultHandler(http.server.BaseHTTPRequestHandler):
                     server.active -= 1
             return
         else:
-            data = EMPTY  # registration/test before arming; never used in measurement
+            data = REGISTRATION  # registration/test before arming; never used in measurement
         self.send_response(200)
         self.send_header("Content-Type", "application/xml")
         self.send_header("Content-Length", str(len(data)))
@@ -312,7 +364,12 @@ def registered_indexer(api, fault_url, report):
     require(len(schemas) == 1, "Prowlarr has no unambiguous Torznab schema")
     schema = schemas[0]
     schema.pop("id", None)
-    schema.update(name=name, enable=True, priority=50, tags=[])
+    # Prowlarr refuses an indexer without an app profile (HTTP 400). The rig's owned
+    # Prowlarr has exactly its default profile; ambiguity is refused, not guessed.
+    profiles = api.call("/api/v1/appprofile")
+    require(isinstance(profiles, list) and len(profiles) == 1 and type(profiles[0].get("id")) is int,
+            "Prowlarr has no unambiguous app profile")
+    schema.update(name=name, enable=True, priority=50, tags=[], appProfileId=profiles[0]["id"])
     fields = {f["name"]: f for f in schema["fields"]}
     require("baseUrl" in fields, "Torznab schema has no baseUrl")
     fields["baseUrl"]["value"] = fault_url
@@ -353,7 +410,12 @@ def search(config, report):
         fault.armed = True
         # Discovery is cached. A bounded warmup proves this indexer was discovered,
         # not just enabled in Prowlarr. Do not clear health state or tune production.
-        deadline = time.monotonic() + 90
+        # The isolated rig owns a 1-minute discovery TTL; the bound covers one full
+        # TTL expiry plus a budget-bounded refresh search, never an unbounded wait.
+        warmup = int(config.get("discovery_warmup_seconds", 150))
+        require(30 <= warmup <= 600, "discovery_warmup_seconds must be 30..600")
+        report["discovery_warmup_seconds"] = warmup
+        deadline = time.monotonic() + warmup
         while not fault.snapshot()["requests"]:
             before = time.monotonic()
             rig.call("/Plugins/PhantomLibrary/Items/" + urllib.parse.quote(ids["movie"], safe="")
@@ -384,16 +446,12 @@ def search(config, report):
 
 
 def configuration(path):
-    if path:
-        return json.loads(Path(path).read_text())
-    # Check: has no host-local config path and no site identifiers. An explicitly
-    # labelled in-cluster Secret is the durable runtime input for unattended checks.
-    result = subprocess.run(["kubectl", "--request-timeout=20s", "get", "secrets", "--all-namespaces",
-                             "-l", "acceptance.phantom-library/config=p13-source-search", "-o", "json"],
-                            check=True, capture_output=True, text=True, timeout=30)
-    items = json.loads(result.stdout)["items"]
-    require(len(items) == 1, "exactly one labelled P13 runtime config Secret is required (or --config/P13_CONFIG)")
-    return json.loads(base64.b64decode(items[0]["data"]["config.json"], validate=True))
+    # The no-argument DoD (scripts/tests/p13-source-search-live.test.sh) acquires the
+    # isolated rig via tools/ci/p13-isolated-indexer-rig, which supplies P13_CONFIG.
+    # There is deliberately no fallback to shared/production endpoints.
+    require(path, "P13_CONFIG/--config is required; run scripts/tests/p13-source-search-live.test.sh, "
+                  "which acquires the isolated indexer rig")
+    return json.loads(Path(path).read_text())
 
 
 def interrupted(signum, _):
