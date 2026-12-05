@@ -173,7 +173,10 @@ public sealed partial class PhantomDb
               AND (priority < @user OR checked_at IS NULL OR next_check_at >= @dormant);";
         cmd.AddWithValue("@user", UserActivityPriority);
         cmd.AddWithValue("@dormant", DormantDue);
-        cmd.AddWithValue("@now", now.ToUnixTimeSeconds());
+        // claim_due < now is strict: one second in the past makes the opened
+        // episodes claimable in the SAME second (otherwise background buckets
+        // win every claim for up to a second after the open).
+        cmd.AddWithValue("@now", now.ToUnixTimeSeconds() - 1);
         cmd.AddWithValue("@tmdb", seriesTmdbId);
         cmd.AddWithValue("@season", season ?? int.MinValue);
         cmd.AddWithValue("@limit", limit);

@@ -3235,7 +3235,7 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
             cmd.AddWithValue("@priority", priority);
             cmd.AddWithValue("@user", UserActivityPriority);
             cmd.AddWithValue("@dormant", DormantDue);
-            cmd.AddWithValue("@now", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            cmd.AddWithValue("@now", DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 1); // claim_due < now is strict: claimable this second
             cmd.AddWithValue("@tmdb", tmdbId);
             cmd.AddWithValue("@type", type);
             cmd.AddWithValue("@season", season);

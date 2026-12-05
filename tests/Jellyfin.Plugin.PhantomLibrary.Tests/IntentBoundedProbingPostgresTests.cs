@@ -507,6 +507,22 @@ ANALYZE availability_items");
             Assert.Null(await Sql("SELECT policy FROM availability_reschedule")); // background maintenance skipped while yielding
             output.WriteLine("YIELD user row claimed+completed inside the yield window; background row and policy sweep deferred");
 
+            // Same-second admission: a just-opened series must win the VERY NEXT
+            // claim against a due background representative (claim_due < now is
+            // strict; promotion must not leave the user row unclaimable for the
+            // rest of its second).
+            await Sql($@"INSERT INTO availability_items(tmdb_id,type,season,episode,status,next_check_at,priority)
+VALUES (700,'episode',1,1,'unknown',{DateTimeOffset.UtcNow.AddMinutes(-1).ToUnixTimeSeconds()},1),
+       (701,'episode',1,1,'unknown',{PhantomDb.DormantDue},0),(701,'episode',1,2,'unknown',{PhantomDb.DormantDue},0)");
+            var openedAt = DateTimeOffset.UtcNow;
+            Assert.Equal(2, await db.PromoteSeriesOpenAsync(701, null, 2, openedAt, default));
+            await db.PromoteForUserActivityAsync(2, "movie", null, null, openedAt, default);
+            var sameSecond = await db.ClaimDueAvailabilityBatchAsync("same-second", TimeSpan.FromMinutes(1), openedAt, "p", 1, default, "episode");
+            Assert.Equal(701, Assert.Single(sameSecond).TmdbId);
+            foreach (var l in sameSecond) await db.ReleaseAvailabilityLeaseAsync(l, default);
+            await Sql("DELETE FROM availability_items WHERE tmdb_id IN (700,701)");
+            output.WriteLine("SAME-SECOND opened series episode claimed ahead of a due background representative");
+
             // Repeated policy changes + cancellation + restart on a 600-row clone.
             await Sql($@"INSERT INTO availability_items(tmdb_id,type,season,episode,status,checked_at,next_check_at,priority,probe_policy_hash)
 SELECT 1000+k,CASE WHEN k%2=0 THEN 'movie' ELSE 'episode' END,CASE WHEN k%2=0 THEN -1 ELSE 1 END,CASE WHEN k%2=0 THEN -1 ELSE 1 END,
