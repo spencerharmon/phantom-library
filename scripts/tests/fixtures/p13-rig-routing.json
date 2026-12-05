@@ -1,0 +1,396 @@
+{
+ "dev_host": "dev.tv.example.com",
+ "endpoints": {
+  "blue": {
+   "subsets": [
+    {
+     "addresses": [
+      {
+       "ip": "192.0.2.177",
+       "nodeName": "spray",
+       "targetRef": {
+        "kind": "Pod",
+        "name": "phantom-library-blue-bc8664d5-7c8p4",
+        "namespace": "phantom-library",
+        "uid": "616091c2-d173-4031-acd9-39b01c82db43"
+       }
+      }
+     ],
+     "ports": [
+      {
+       "name": "http",
+       "port": 8096,
+       "protocol": "TCP"
+      },
+      {
+       "name": "dashboard",
+       "port": 9080,
+       "protocol": "TCP"
+      },
+      {
+       "name": "gostorm",
+       "port": 8090,
+       "protocol": "TCP"
+      }
+     ]
+    }
+   ]
+  },
+  "green": {
+   "subsets": [
+    {
+     "addresses": [
+      {
+       "ip": "192.0.2.45",
+       "nodeName": "spray",
+       "targetRef": {
+        "kind": "Pod",
+        "name": "phantom-library-green-0",
+        "namespace": "phantom-library",
+        "uid": "c00b88da-485b-45ec-9ea5-145c868ba8ea"
+       }
+      }
+     ],
+     "ports": [
+      {
+       "name": "http",
+       "port": 8096,
+       "protocol": "TCP"
+      },
+      {
+       "name": "dashboard",
+       "port": 9080,
+       "protocol": "TCP"
+      },
+      {
+       "name": "gostorm",
+       "port": 8090,
+       "protocol": "TCP"
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "expected_cd_fingerprint": "54875d0c913bc2a9aff98c43da80ecee6cfcc17d925b7f23237318c1d804e5f0",
+ "ingress": {
+  "items": [
+   {
+    "metadata": {
+     "annotations": {
+      "traefik.ingress.kubernetes.io/router.entrypoints": "websecure",
+      "traefik.ingress.kubernetes.io/router.middlewares": "phantom-library-jellyfin-oidc-auth@kubernetescrd"
+     },
+     "name": "phantom-library-blue",
+     "uid": "7ae0bf54-733a-4276-83a4-fd46bc24e7dd"
+    },
+    "spec": {
+     "ingressClassName": "traefik",
+     "rules": [
+      {
+       "host": "blue.tv.example.com",
+       "http": {
+        "paths": [
+         {
+          "backend": {
+           "service": {
+            "name": "phantom-library-blue",
+            "port": {
+             "number": 8096
+            }
+           }
+          },
+          "path": "/",
+          "pathType": "Prefix"
+         }
+        ]
+       }
+      },
+      {
+       "host": "tv.example.com",
+       "http": {
+        "paths": [
+         {
+          "backend": {
+           "service": {
+            "name": "phantom-library-blue",
+            "port": {
+             "number": 8096
+            }
+           }
+          },
+          "path": "/",
+          "pathType": "Prefix"
+         }
+        ]
+       }
+      },
+      {
+       "host": "tiramisu.blue.tv.example.com",
+       "http": {
+        "paths": [
+         {
+          "backend": {
+           "service": {
+            "name": "phantom-library-blue-splash",
+            "port": {
+             "number": 80
+            }
+           }
+          },
+          "path": "/",
+          "pathType": "Prefix"
+         }
+        ]
+       }
+      },
+      {
+       "host": "tiramisu.tv.example.com",
+       "http": {
+        "paths": [
+         {
+          "backend": {
+           "service": {
+            "name": "phantom-library-blue-splash",
+            "port": {
+             "number": 80
+            }
+           }
+          },
+          "path": "/",
+          "pathType": "Prefix"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   },
+   {
+    "metadata": {
+     "annotations": {
+      "traefik.ingress.kubernetes.io/router.entrypoints": "websecure",
+      "traefik.ingress.kubernetes.io/router.middlewares": "phantom-library-jellyfin-oidc-auth@kubernetescrd"
+     },
+     "name": "phantom-library-green",
+     "uid": "0546c851-5da3-4b7b-be10-0d9f84b596f0"
+    },
+    "spec": {
+     "ingressClassName": "traefik",
+     "rules": [
+      {
+       "host": "green.tv.example.com",
+       "http": {
+        "paths": [
+         {
+          "backend": {
+           "service": {
+            "name": "phantom-library-green",
+            "port": {
+             "number": 8096
+            }
+           }
+          },
+          "path": "/",
+          "pathType": "Prefix"
+         }
+        ]
+       }
+      },
+      {
+       "host": "dev.tv.example.com",
+       "http": {
+        "paths": [
+         {
+          "backend": {
+           "service": {
+            "name": "phantom-library-green",
+            "port": {
+             "number": 8096
+            }
+           }
+          },
+          "path": "/",
+          "pathType": "Prefix"
+         }
+        ]
+       }
+      },
+      {
+       "host": "tiramisu.green.tv.example.com",
+       "http": {
+        "paths": [
+         {
+          "backend": {
+           "service": {
+            "name": "phantom-library-green-splash",
+            "port": {
+             "number": 80
+            }
+           }
+          },
+          "path": "/",
+          "pathType": "Prefix"
+         }
+        ]
+       }
+      },
+      {
+       "host": "tiramisu.dev.tv.example.com",
+       "http": {
+        "paths": [
+         {
+          "backend": {
+           "service": {
+            "name": "phantom-library-green-splash",
+            "port": {
+             "number": 80
+            }
+           }
+          },
+          "path": "/",
+          "pathType": "Prefix"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "pods": {
+  "items": [
+   {
+    "metadata": {
+     "labels": {
+      "app.kubernetes.io/component": "jellyfin",
+      "app.kubernetes.io/instance": "phantom-library-blue",
+      "app.kubernetes.io/name": "phantom-library",
+      "app.kubernetes.io/part-of": "phantom-library"
+     },
+     "name": "phantom-library-blue-bc8664d5-7c8p4",
+     "ownerReferences": [
+      {
+       "apiVersion": "apps/v1",
+       "blockOwnerDeletion": true,
+       "controller": true,
+       "kind": "ReplicaSet",
+       "name": "phantom-library-blue-bc8664d5",
+       "uid": "c823ad5e-7d75-43d0-9630-d76fa3902885"
+      }
+     ],
+     "uid": "616091c2-d173-4031-acd9-39b01c82db43"
+    },
+    "status": {
+     "podIP": "192.0.2.177"
+    }
+   },
+   {
+    "metadata": {
+     "labels": {
+      "app.kubernetes.io/component": "tiramisu-splash",
+      "app.kubernetes.io/instance": "phantom-library-blue",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "phantom-library",
+      "app.kubernetes.io/part-of": "phantom-library"
+     },
+     "name": "phantom-library-blue-splash-6f57f84bdf-bvz7w",
+     "ownerReferences": [
+      {
+       "apiVersion": "apps/v1",
+       "blockOwnerDeletion": true,
+       "controller": true,
+       "kind": "ReplicaSet",
+       "name": "phantom-library-blue-splash-6f57f84bdf",
+       "uid": "4a1ef469-a1d3-4385-b269-719d9325e0c9"
+      }
+     ],
+     "uid": "dc4a0f5f-b204-425e-8d88-e550127bc35a"
+    },
+    "status": {
+     "podIP": "192.0.2.150"
+    }
+   },
+   {
+    "metadata": {
+     "labels": {
+      "app.kubernetes.io/component": "jellyfin",
+      "app.kubernetes.io/instance": "phantom-library-green",
+      "app.kubernetes.io/name": "phantom-library",
+      "app.kubernetes.io/part-of": "phantom-library"
+     },
+     "name": "phantom-library-green-0",
+     "ownerReferences": [
+      {
+       "apiVersion": "apps/v1",
+       "blockOwnerDeletion": true,
+       "controller": true,
+       "kind": "StatefulSet",
+       "name": "phantom-library-green",
+       "uid": "9c9c19d6-1897-459a-b9d7-e3a4522dc495"
+      }
+     ],
+     "uid": "c00b88da-485b-45ec-9ea5-145c868ba8ea"
+    },
+    "status": {
+     "podIP": "192.0.2.45"
+    }
+   },
+   {
+    "metadata": {
+     "labels": {
+      "app.kubernetes.io/component": "tiramisu-splash",
+      "app.kubernetes.io/instance": "phantom-library-green",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "phantom-library",
+      "app.kubernetes.io/part-of": "phantom-library"
+     },
+     "name": "phantom-library-green-splash-7f7bf89bb6-jlhvc",
+     "ownerReferences": [
+      {
+       "apiVersion": "apps/v1",
+       "blockOwnerDeletion": true,
+       "controller": true,
+       "kind": "ReplicaSet",
+       "name": "phantom-library-green-splash-7f7bf89bb6",
+       "uid": "7d0eba3c-601b-47d7-9a49-56390993bff7"
+      }
+     ],
+     "uid": "44f44908-3ae1-4acb-aae9-58e05720ab7f"
+    },
+    "status": {
+     "podIP": "192.0.2.146"
+    }
+   },
+   {
+    "metadata": {
+     "labels": {
+      "app.kubernetes.io/component": "prowlarr",
+      "app.kubernetes.io/instance": "phantom-library-shared",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "phantom-library",
+      "app.kubernetes.io/part-of": "phantom-library"
+     },
+     "name": "prowlarr-b89df7569-lln2w",
+     "ownerReferences": [
+      {
+       "apiVersion": "apps/v1",
+       "blockOwnerDeletion": true,
+       "controller": true,
+       "kind": "ReplicaSet",
+       "name": "prowlarr-b89df7569",
+       "uid": "2da47746-73aa-480a-9741-96ef1c60574b"
+      }
+     ],
+     "uid": "2f339e38-2830-4cf9-8331-7c09c94a4949"
+    },
+    "status": {
+     "podIP": "192.0.2.169"
+    }
+   }
+  ]
+ },
+ "prod_host": "tv.example.com",
+ "provenance": "generated by actions scripts/phantom-cd-routing.sh resolve (REAL_KUBECTL fake) on a sanitized copy of live routing 2026-12-05"
+}
