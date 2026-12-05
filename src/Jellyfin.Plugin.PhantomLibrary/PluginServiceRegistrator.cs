@@ -193,6 +193,13 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<PhantomMaterialisingMediaSourceProvider>();
         serviceCollection.AddSingleton<IMediaSourceProvider>(sp => sp.GetRequiredService<PhantomMaterialisingMediaSourceProvider>());
 
+        // p12b: a lost materialised file must not survive on the channel BaseItem
+        // (core builds that static source before providers run). Rebuild the item
+        // and map a stale selected MediaSourceId to its opener before PlaybackInfo.
+        serviceCollection.AddSingleton<Materialisation.MaterialisedItemRecovery>();
+        serviceCollection.AddScoped<Materialisation.PlaybackInfoRecoveryFilter>();
+        serviceCollection.AddSingleton<Microsoft.Extensions.Options.IConfigureOptions<Microsoft.AspNetCore.Mvc.MvcOptions>, Materialisation.PlaybackInfoRecoveryMvcOptions>();
+
         // Channels.
         serviceCollection.AddSingleton<IChannel, PhantomMoviesChannel>();
         serviceCollection.AddSingleton<IChannel, PhantomShowsChannel>();

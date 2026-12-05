@@ -4,6 +4,10 @@ using Jellyfin.Plugin.PhantomLibrary.Materialisation;
 using Jellyfin.Plugin.PhantomLibrary.Scheduled;
 using Jellyfin.Plugin.PhantomLibrary.State;
 using MediaBrowser.Controller.Channels;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Model.Dto;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Xunit;
@@ -88,7 +92,7 @@ public sealed class MaterialisedFileStateTests : IDisposable
         var state = new ChannelStateProvider(_db);
         var kind = type == "movie" ? ChannelStateProvider.KindMovies : ChannelStateProvider.KindShows;
         var previous = state.DataVersion(kind);
-        var task = new MaterialisedFilesTask(_db, state, refresh.Object, NullLogger<MaterialisedFilesTask>.Instance);
+        var task = new MaterialisedFilesTask(_db, Recovery(refresh, state), NullLogger<MaterialisedFilesTask>.Instance);
         await task.ExecuteAsync(new Progress<double>(), CancellationToken.None);
         Assert.Null(await _db.GetMaterialisedStateAsync(1, type, lost.Season, lost.Episode, CancellationToken.None));
         Assert.Equal(live, await _db.GetMaterialisedStateAsync(2, type, live.Season, live.Episode, CancellationToken.None));
@@ -100,5 +104,105 @@ public sealed class MaterialisedFileStateTests : IDisposable
         await task.ExecuteAsync(new Progress<double>(), CancellationToken.None);
         refresh.VerifyNoOtherCalls();
         Assert.Equal(2, task.GetDefaultTriggers().Count());
+    }
+
+    private MaterialisedItemRecovery Recovery(Mock<IChannelItemRefreshManager> refresh, ChannelStateProvider? state = null)
+        => new(_db, state ?? new ChannelStateProvider(_db), refresh.Object, NullLogger<MaterialisedItemRecovery>.Instance);
+
+    private static BaseItem Item(string type, int tmdb, string? path) => type == "movie"
+        ? new Movie { Id = Guid.NewGuid(), ChannelId = ChannelIds.Movies, ExternalId = ChannelItemId.ForMovie(tmdb).Encode(), Path = path }
+        : new Episode { Id = Guid.NewGuid(), ChannelId = ChannelIds.Shows, ExternalId = ChannelItemId.ForEpisode(tmdb, 1, 2).Encode(), Path = path };
+
+    private static void VerifyRefreshed(Mock<IChannelItemRefreshManager> refresh, string type, int tmdb, Func<Times> times)
+        => refresh.Verify(r => r.RefreshChannelItemAsync(
+                type == "movie" ? ChannelIds.Movies : ChannelIds.Shows,
+                type == "movie" ? "movie_" + tmdb : "episode_" + tmdb + "_s01e02",
+                It.Is<ChannelItemRefreshOptions>(o => o.ForceUpdate && o.InvalidateMediaInfoCache && !o.ForceProbe),
+                It.IsAny<CancellationToken>()), times);
+
+    [Theory]
+    [InlineData("movie")]
+    [InlineData("episode")]
+    public async Task AccessRecovery_LostFile_CorrectsRowAndRebuildsStaleBaseItem(string type)
+    {
+        // The BaseItem still names the dead materialised file: core builds its
+        // static source (id = item id) before any provider. Recovery must rebuild it.
+        var row = await Seed(type, 41, false);
+        var refresh = new Mock<IChannelItemRefreshManager>(MockBehavior.Loose);
+        var recovered = await Recovery(refresh).EnsureLiveAsync(Item(type, 41, row.FusePath), "access", CancellationToken.None);
+        Assert.True(recovered);
+        Assert.Null(await _db.GetMaterialisedStateAsync(41, type, row.Season, row.Episode, CancellationToken.None));
+        VerifyRefreshed(refresh, type, 41, Times.Once);
+    }
+
+    [Theory]
+    [InlineData("movie")]
+    [InlineData("episode")]
+    public async Task AccessRecovery_RowAlreadyCorrected_DeadItemPathStillRebuilt(string type)
+    {
+        // e.g. native-open or a provider lookup already deleted the row but the
+        // BaseItem was not rebuilt: the item alone must not keep the dead source.
+        var refresh = new Mock<IChannelItemRefreshManager>(MockBehavior.Loose);
+        var dead = Path.Combine(_root, "gone.mkv");
+        Assert.True(await Recovery(refresh).EnsureLiveAsync(Item(type, 42, dead), "access", CancellationToken.None));
+        VerifyRefreshed(refresh, type, 42, Times.Once);
+    }
+
+    [Theory]
+    [InlineData("movie")]
+    [InlineData("episode")]
+    public async Task AccessRecovery_LiveOrUnmaterialised_IsNoOp(string type)
+    {
+        var row = await Seed(type, 43, true);
+        var refresh = new Mock<IChannelItemRefreshManager>(MockBehavior.Strict);
+        var recovery = Recovery(refresh);
+        Assert.False(await recovery.EnsureLiveAsync(Item(type, 43, row.FusePath), "access", CancellationToken.None));
+        Assert.False(await recovery.EnsureLiveAsync(Item(type, 44, string.Empty), "access", CancellationToken.None));
+        var foreign = Item(type, 45, Path.Combine(_root, "gone.mkv"));
+        foreign.ChannelId = Guid.NewGuid();
+        Assert.False(await recovery.EnsureLiveAsync(foreign, "access", CancellationToken.None));
+        Assert.Equal(row, await _db.GetMaterialisedStateAsync(43, type, row.Season, row.Episode, CancellationToken.None));
+    }
+
+    private static MediaSourceInfo Opener(string type) => PhantomMaterialisingMediaSourceProvider.CreateOpeningMediaSource(
+        type == "movie" ? ChannelItemId.ForMovie(1) : ChannelItemId.ForEpisode(1, 1, 2), prefixedToken: true);
+
+    [Theory]
+    [InlineData("movie")]
+    [InlineData("episode")]
+    public void SelectedMaterialisedSource_MapsToSingleOpener_BothIdFormats(string type)
+    {
+        var itemId = Guid.NewGuid();
+        var opener = Opener(type);
+        Assert.Equal(opener.Id, MaterialisedItemRecovery.ReplacementSourceId(itemId, itemId.ToString("N"), new[] { opener }));
+        Assert.Equal(opener.Id, MaterialisedItemRecovery.ReplacementSourceId(itemId, itemId.ToString("D"), new[] { opener }));
+    }
+
+    [Theory]
+    [InlineData("movie")]
+    [InlineData("episode")]
+    public void SelectedSource_UnchangedWhenPresentForeignOrAmbiguous(string type)
+    {
+        var itemId = Guid.NewGuid();
+        var n = itemId.ToString("N");
+        var opener = Opener(type);
+        var real = new MediaSourceInfo { Id = n, Path = "/m/x.mkv" };
+        Assert.Null(MaterialisedItemRecovery.ReplacementSourceId(itemId, n, new[] { real }));
+        Assert.Null(MaterialisedItemRecovery.ReplacementSourceId(itemId, Guid.NewGuid().ToString("N"), new[] { opener }));
+        Assert.Null(MaterialisedItemRecovery.ReplacementSourceId(itemId, opener.Id, new[] { opener }));
+        Assert.Null(MaterialisedItemRecovery.ReplacementSourceId(itemId, null, new[] { opener }));
+        Assert.Null(MaterialisedItemRecovery.ReplacementSourceId(itemId, n,
+            new[] { opener, new MediaSourceInfo { Id = Guid.NewGuid().ToString("N"), Path = "/m/dead.mkv" } }));
+    }
+
+    [Fact]
+    public void Filter_TargetsOnlyCorePlaybackInfoActions()
+    {
+        static Microsoft.AspNetCore.Mvc.Controllers.ControllerActionDescriptor A(string c, string a) => new() { ControllerName = c, ActionName = a };
+        Assert.True(PlaybackInfoRecoveryFilter.IsPlaybackInfo(A("MediaInfo", "GetPostedPlaybackInfo")));
+        Assert.True(PlaybackInfoRecoveryFilter.IsPlaybackInfo(A("MediaInfo", "GetPlaybackInfo")));
+        Assert.False(PlaybackInfoRecoveryFilter.IsPlaybackInfo(A("MediaInfo", "OpenLiveStream")));
+        Assert.False(PlaybackInfoRecoveryFilter.IsPlaybackInfo(A("Items", "GetPlaybackInfo")));
+        Assert.False(PlaybackInfoRecoveryFilter.IsPlaybackInfo(null));
     }
 }

@@ -2,10 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
-using Jellyfin.Plugin.PhantomLibrary.Channels;
 using Jellyfin.Plugin.PhantomLibrary.Materialisation;
 using Jellyfin.Plugin.PhantomLibrary.State;
-using MediaBrowser.Controller.Channels;
 using MediaBrowser.Model.Tasks;
 using Microsoft.Extensions.Logging;
 
@@ -15,17 +13,14 @@ namespace Jellyfin.Plugin.PhantomLibrary.Scheduled;
 public sealed class MaterialisedFilesTask : IScheduledTask
 {
     private readonly PhantomDb _db;
-    private readonly ChannelStateProvider _state;
-    private readonly IChannelItemRefreshManager _refresh;
+    private readonly MaterialisedItemRecovery _recovery;
     private readonly ILogger<MaterialisedFilesTask> _logger;
 
-    public MaterialisedFilesTask(PhantomDb db, ChannelStateProvider state,
-        IChannelItemRefreshManager refresh, ILogger<MaterialisedFilesTask> logger)
+    public MaterialisedFilesTask(PhantomDb db, MaterialisedItemRecovery recovery, ILogger<MaterialisedFilesTask> logger)
     {
-        _db = db;
-        _state = state;
-        _refresh = refresh;
-        _logger = logger;
+        _db = db ?? throw new ArgumentNullException(nameof(db));
+        _recovery = recovery ?? throw new ArgumentNullException(nameof(recovery));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
 
     public string Name => "Phantom Library — Reconcile Materialised Files";
@@ -50,16 +45,9 @@ public sealed class MaterialisedFilesTask : IScheduledTask
                 var live = await MaterialisedFileState.CheckAsync(_db, row, _logger, "reconcile", cancellationToken).ConfigureAwait(false);
                 if (live is not null)
                     continue;
-                var movie = type == "movie";
-                var kind = movie ? ChannelStateProvider.KindMovies : ChannelStateProvider.KindShows;
-                var id = movie ? ChannelItemId.ForMovie(row.TmdbId) : ChannelItemId.ForEpisode(row.TmdbId, row.Season, row.Episode);
-                _state.BumpDataVersion(kind);
-                await _refresh.RefreshChannelItemAsync(ChannelIds.For(kind), id.Encode(), new ChannelItemRefreshOptions
-                {
-                    ForceUpdate = true,
-                    ForceProbe = false,
-                    InvalidateMediaInfoCache = true,
-                }, cancellationToken).ConfigureAwait(false);
+                // Same rebuild as PlaybackInfo access: the BaseItem must stop
+                // advertising the dead file, not only the registration row.
+                await _recovery.RefreshAsync(row, cancellationToken).ConfigureAwait(false);
             }
         }
         progress.Report(100);

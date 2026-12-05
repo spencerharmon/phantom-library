@@ -6,9 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Materialised file recovery (0.5.7.64)
+### Materialised file recovery (0.5.7.65)
 - PlaybackInfo, native-open and materialisation lookups now correct a missing
   movie/episode registration rather than leave a lying `materialised_state` row.
+  An MVC filter runs before core's PlaybackInfo computes sources: it rebuilds the
+  stale channel BaseItem (whose static `item.Id` file source core builds before any
+  provider) so the item advertises exactly one opener, and maps a client's
+  previously selected materialised MediaSourceId to that opener so selected-source
+  AutoOpen re-materialises instead of returning the dead file.
   Native clients transparently materialise again on open; stable item IDs,
   favourites and resume positions are preserved. A startup/five-minute scheduled
   reconcile also corrects lost files independently of idle eviction, invalidating
