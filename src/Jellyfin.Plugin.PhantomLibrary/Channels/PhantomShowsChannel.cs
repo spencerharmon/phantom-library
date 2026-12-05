@@ -54,7 +54,7 @@ namespace Jellyfin.Plugin.PhantomLibrary.Channels;
 /// per user (see <see cref="PhantomMoviesChannel"/> for why).
 /// </summary>
 public sealed partial class PhantomShowsChannel
-    : IChannel, IChannelItemRefresh, ISupportsMediaProbe, IHasCacheKey, ISupportsLatestMedia
+    : IChannel, IChannelItemRefresh, ISupportsMediaProbe, IHasCacheKey
 {
     private const string OrphanSeriesPrefix = "orphanseries_";
     private const string OrphanSeasonPrefix = "orphanseason_";
@@ -225,11 +225,9 @@ public sealed partial class PhantomShowsChannel
         // Media-typed (never Folder) episode list instead — nothing in it is a
         // Folder, so core never recurses into it.
         // ttfb-warmup-userless-root-churn: warmup gets the full series root.
-        if (string.IsNullOrEmpty(query.FolderId) && userId == Guid.Empty && !ChannelWarmupScope.IsActive)
-        {
-            var latestEpisodes = await BuildLatestEpisodeItemsAsync(cancellationToken).ConfigureAwait(false);
-            return new ChannelItemResult { Items = latestEpisodes, TotalRecordCount = latestEpisodes.Count };
-        }
+        // 2026-12-05: the userless root always returns the full series root (see the note in
+        // PhantomMoviesChannel.GetChannelItems): a latest-episodes subset made core's
+        // GetChannelItemsInternal delete every series BaseItem (~11k live) and their seasons.
 
         if (string.IsNullOrEmpty(query.FolderId))
         {
@@ -308,8 +306,9 @@ public sealed partial class PhantomShowsChannel
             : Array.Empty<MediaSourceInfo>();
     }
 
-    /// <inheritdoc />
-    // restore-latest-row-and-drop-folders: ISupportsLatestMedia re-added —
+    // NOT ISupportsLatestMedia (2026-12-05) — see the note in PhantomMoviesChannel: core's latest
+    // refresh deletes every channel item missing from the bounded root result.
+    // History: restore-latest-row-and-drop-folders re-added ISupportsLatestMedia —
     // see the matching (fuller) note in PhantomMoviesChannel. Series folders
     // are no longer reachable from the Guid.Empty/no-FolderId root query core's
     // RefreshLatestChannelItems issues (it now hits the flat, bounded,

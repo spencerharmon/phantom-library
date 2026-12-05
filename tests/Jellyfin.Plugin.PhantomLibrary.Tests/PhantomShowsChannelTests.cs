@@ -904,26 +904,22 @@ public class PhantomShowsChannelTests : IDisposable
     // ----------------------------------------------------------------
 
     [Fact]
-    public void Channel_ImplementsISupportsLatestMedia()
+    public void Channel_IsNotISupportsLatestMedia()
     {
-        // restore-latest-row-and-drop-folders: ISupportsLatestMedia is back —
-        // core's RefreshLatestChannelItems no longer deep-enumerates every
-        // series's seasons/episodes on every Home load, because the
-        // Guid.Empty/no-FolderId root query it issues now hits the flat,
-        // bounded, Media-only (never Folder) BuildLatestEpisodeItemsAsync
-        // fast path instead of the series-folder catalogue build.
-        Assert.Contains(
+        // 2026-12-05: core's RefreshLatestChannelItems (run for every ISupportsLatestMedia channel on
+        // each Home load) deletes every channel BaseItem missing from the bounded latest-only root
+        // result — it wiped ~29k phantom items live. The marker must stay off.
+        Assert.DoesNotContain(
             typeof(MediaBrowser.Controller.Channels.ISupportsLatestMedia),
             _channel.GetType().GetInterfaces());
     }
 
     [Fact]
-    public async Task GetChannelItems_LatestRefreshRootQuery_ReturnsFlatMaterialisedEpisodes_NeverFolders()
+    public async Task GetChannelItems_UserlessRootQuery_ReturnsSeriesRoot_NeverLatestEpisodes()
     {
-        // The Guid.Empty + no-FolderId shape core's RefreshLatestChannelItems
-        // issues must be O(recent): only materialised_state episodes, and
-        // every returned item is Type=Media (never Folder), so core's
-        // per-folder recursion has nothing to recurse into.
+        // 2026-12-05: a latest-episodes subset for the userless root made core's
+        // GetChannelItemsInternal delete every series BaseItem; the userless root must be the
+        // canonical series-folder root.
         await SeedSeriesMetaAsync(1399, "Game of Thrones");
         await _db.UpsertTmdbEpisodeAsync(
             new TmdbEpisodeRow(1399, 1, 1, "Winter Is Coming", "Pilot synopsis", null, null, 50, DateTimeOffset.UtcNow),
@@ -934,10 +930,8 @@ public class PhantomShowsChannelTests : IDisposable
 
         var result = await _channel.GetChannelItems(new InternalChannelItemQuery(), CancellationToken.None);
 
-        var item = Assert.Single(result.Items);
-        Assert.Equal("episode_1399_s01e01", item.Id);
-        Assert.Equal(ChannelItemType.Media, item.Type);
-        Assert.Equal(fusePath, item.MediaSources[0].Path);
+        Assert.DoesNotContain(result.Items, i => i.Id == "episode_1399_s01e01");
+        Assert.All(result.Items, i => Assert.NotEqual(ChannelItemType.Media, i.Type));
     }
 
     [Fact]
@@ -965,8 +959,10 @@ public class PhantomShowsChannelTests : IDisposable
         Assert.All(result.Items, i => Assert.Equal(ChannelItemType.Folder, i.Type));
         Assert.DoesNotContain(result.Items, i => i.Id == "episode_1399_s01e01");
 
-        var latest = await _channel.GetChannelItems(new InternalChannelItemQuery(), CancellationToken.None);
-        Assert.Equal("episode_1399_s01e01", Assert.Single(latest.Items).Id);
+        // 2026-12-05: outside the scope the userless root is ALSO the series root (never the
+        // latest-episodes subset that made core delete every series BaseItem).
+        var userless = await _channel.GetChannelItems(new InternalChannelItemQuery(), CancellationToken.None);
+        Assert.Equal(result.Items.Select(i => i.Id).OrderBy(i => i), userless.Items.Select(i => i.Id).OrderBy(i => i));
     }
 
     [Fact]
@@ -980,8 +976,7 @@ public class PhantomShowsChannelTests : IDisposable
         File.WriteAllText(fusePath, string.Empty);
         await _db.InsertMaterialisedStateAsync(1399, "episode", 1, 1, "/stub/e1", fusePath, CancellationToken.None);
 
-        var latestMedia = (MediaBrowser.Controller.Channels.ISupportsLatestMedia)_channel;
-        var items = (await latestMedia.GetLatestMedia(new ChannelLatestMediaSearch(), CancellationToken.None)).ToList();
+        var items = (await _channel.GetLatestMedia(new ChannelLatestMediaSearch(), CancellationToken.None)).ToList();
 
         var item = Assert.Single(items);
         Assert.Equal("episode_1399_s01e01", item.Id);

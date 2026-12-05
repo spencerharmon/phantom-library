@@ -662,25 +662,22 @@ public class PhantomMoviesChannelTests : IDisposable
     }
 
     [Fact]
-    public void Channel_ImplementsISupportsLatestMedia()
+    public void Channel_IsNotISupportsLatestMedia()
     {
-        // restore-latest-row-and-drop-folders: ISupportsLatestMedia is back —
-        // the channel is now flat (no folder tiles) and the Guid.Empty/no-
-        // FolderId root query core's RefreshLatestChannelItems issues hits the
-        // O(recent) materialised_state-only fast path, not the full
-        // orphan-enumerating, TMDB-calling catalogue build.
-        Assert.Contains(
+        // 2026-12-05: core's RefreshLatestChannelItems (run for every ISupportsLatestMedia channel on
+        // each Home load) deletes every channel BaseItem missing from the bounded latest-only root
+        // result — it wiped ~29k phantom items live. The marker must stay off.
+        Assert.DoesNotContain(
             typeof(MediaBrowser.Controller.Channels.ISupportsLatestMedia),
             _channel.GetType().GetInterfaces());
     }
 
     [Fact]
-    public async Task GetChannelItems_LatestRefreshRootQuery_ReturnsOnlyMaterialisedItems()
+    public async Task GetChannelItems_UserlessRootQuery_ReturnsFullCatalogue_NeverLatestOnlySubset()
     {
-        // The Guid.Empty + no-FolderId shape core's RefreshLatestChannelItems
-        // issues must be O(recent): only materialised_state rows, never an
-        // unmaterialised/available-only phantom (that would require the full
-        // BuildFlatMovieItemsAsync catalogue scan).
+        // 2026-12-05: core's GetChannelItemsInternal deletes every channel BaseItem missing from a
+        // userless root result, so that result must be the full catalogue (materialised AND
+        // available-only phantoms), never a latest-only subset.
         await SeedMetaAsync(202, "Materialised Movie");
         var fusePath = Path.Combine(_moviesRoot, "202.mkv");
         File.WriteAllText(fusePath, string.Empty);
@@ -691,9 +688,8 @@ public class PhantomMoviesChannelTests : IDisposable
 
         var result = await _channel.GetChannelItems(new InternalChannelItemQuery(), CancellationToken.None);
 
-        var item = Assert.Single(result.Items);
-        Assert.Equal("movie_202", item.Id);
-        Assert.Equal(fusePath, item.MediaSources[0].Path);
+        Assert.Contains(result.Items, i => i.Id == "movie_202");
+        Assert.Contains(result.Items, i => i.Id == "movie_203");
     }
 
     [Fact]
@@ -721,10 +717,11 @@ public class PhantomMoviesChannelTests : IDisposable
         Assert.Contains("movie_202", ids);
         Assert.Contains("movie_203", ids);
 
-        // Outside the scope the real Home Latest path stays bounded/latest-only.
+        // 2026-12-05: outside the scope the userless root is ALSO the full catalogue — a
+        // latest-only subset made core delete every other channel BaseItem.
         Assert.Equal(string.Empty, _channel.GetCacheKey(string.Empty));
-        var latest = await _channel.GetChannelItems(new InternalChannelItemQuery(), CancellationToken.None);
-        Assert.Equal("movie_202", Assert.Single(latest.Items).Id);
+        var userless = await _channel.GetChannelItems(new InternalChannelItemQuery(), CancellationToken.None);
+        Assert.Equal(ids.OrderBy(i => i), userless.Items.Select(i => i.Id).OrderBy(i => i));
     }
 
     [Fact]
@@ -735,8 +732,7 @@ public class PhantomMoviesChannelTests : IDisposable
         File.WriteAllText(fusePath, string.Empty);
         await _db.InsertMaterialisedStateAsync(202, "movie", -1, -1, "/stub/202.mkv", fusePath, CancellationToken.None);
 
-        var latestMedia = (MediaBrowser.Controller.Channels.ISupportsLatestMedia)_channel;
-        var items = (await latestMedia.GetLatestMedia(new ChannelLatestMediaSearch(), CancellationToken.None)).ToList();
+        var items = (await _channel.GetLatestMedia(new ChannelLatestMediaSearch(), CancellationToken.None)).ToList();
 
         var item = Assert.Single(items);
         Assert.Equal("movie_202", item.Id);

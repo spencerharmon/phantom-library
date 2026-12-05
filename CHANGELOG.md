@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Home loads no longer wipe the phantom catalogue. Both channels were marked
+  `ISupportsLatestMedia`, so every Home load ran core's latest refresh, which
+  queries the userless channel root and DELETES every existing channel BaseItem
+  missing from the result; the plugin answered that root with a bounded
+  latest-only subset, so ~18k movies + ~11k series (and their seasons/episodes)
+  were removed within seconds (open detail pages 404, playback failed, FK
+  errors) until warmup rebuilt them. The marker is dropped and the userless
+  root now always returns the full catalogue. The Home shelves replace the
+  "Latest in Phantom ..." row.
+
+### Fixed
 - "Peers (DHT)" sort label: jellyfin-web's en-us string is "Critics rating" (not
   "Critic Rating"), so the relabel never matched; it now matches either form and
   also recognises the Phantom channel page by its header. The swarm-health

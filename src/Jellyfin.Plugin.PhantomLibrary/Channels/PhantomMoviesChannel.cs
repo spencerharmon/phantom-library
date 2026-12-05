@@ -42,7 +42,7 @@ namespace Jellyfin.Plugin.PhantomLibrary.Channels;
 /// filtered result is never served to another.
 /// </summary>
 public sealed class PhantomMoviesChannel
-    : IChannel, IChannelItemRefresh, ISupportsMediaProbe, IHasCacheKey, ISupportsLatestMedia
+    : IChannel, IChannelItemRefresh, ISupportsMediaProbe, IHasCacheKey
 {
     private readonly PhantomDb _db;
     private readonly GostreamFilesystemEnumerator _enumerator;
@@ -190,11 +190,11 @@ public sealed class PhantomMoviesChannel
         // browse must persist the FULL catalogue (flat build, Guid.Empty = no
         // hidden subtraction), never the latest-only subset that makes core
         // delete every other channel BaseItem.
-        if (query.UserId == Guid.Empty && !ChannelWarmupScope.IsActive)
-        {
-            var latest = await BuildLatestMovieItemsAsync(cancellationToken).ConfigureAwait(false);
-            return new ChannelItemResult { Items = latest, TotalRecordCount = latest.Count };
-        }
+        // 2026-12-05: NO bounded latest-only answer for the userless root any more. Every
+        // userless root query (core's latest refresh, the "Refresh Channels" task) goes through
+        // GetChannelItemsInternal, which DELETES each existing channel BaseItem missing from the
+        // result — a latest-only subset wiped ~18k phantom movies live. The userless root always
+        // returns the full catalogue (exactly what the warmup scope already did).
 
         var flatItems = await BuildFlatMovieItemsAsync(query.UserId, cancellationToken).ConfigureAwait(false);
 
@@ -606,8 +606,14 @@ public sealed class PhantomMoviesChannel
         }
     }
 
-    /// <inheritdoc />
-    // restore-latest-row-and-drop-folders: ISupportsLatestMedia re-added.
+    // NOT ISupportsLatestMedia (2026-12-05): core's GetLatestChannelItemsInternal runs
+    // RefreshLatestChannelItems -> GetChannelItemsInternal for every ISupportsLatestMedia channel on
+    // each Home load, and that path DELETES every existing channel BaseItem missing from the
+    // (deliberately bounded, latest-only) root result. Observed live: one Home load removed ~18k
+    // movies + ~11k series (and their seasons/episodes) within seconds, breaking open detail pages
+    // and playback until warmup rebuilt them. The Home shelves (phantomShelves.js) replace the
+    // "Latest in Phantom ..." row. GetLatestMedia stays as a plain method for direct callers.
+    // History: restore-latest-row-and-drop-folders re-added ISupportsLatestMedia.
     // It was dropped 2026-06-28 because core's RefreshLatestChannelItems
     // (ChannelManager.cs) uses `is ISupportsLatestMedia` only as a marker to
     // pick channels to refresh, then deep-enumerates them via GetChannelItems
