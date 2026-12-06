@@ -39,7 +39,9 @@ public sealed class UserPrefsDto
 /// <see cref="PhantomLibraryUserController"/>, which is not elevation-gated.
 /// </remarks>
 [ApiController]
-[Authorize(Policy = "RequiresElevation")]
+// Any signed-in user: the item-page source picker and kebab actions call these. Admin-only
+// operations carry RequiresElevation individually (the picker 403'd for every non-admin user).
+[Authorize]
 [Route("Plugins/PhantomLibrary")]
 [Produces("application/json")]
 public sealed class PhantomLibraryController : ControllerBase
@@ -196,6 +198,7 @@ public sealed class PhantomLibraryController : ControllerBase
     /// availability probing; new series rows enqueue expansion.
     /// </summary>
     [HttpPost("Recommendations/Ingest")]
+    [Authorize(Policy = "RequiresElevation")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     public async Task<IActionResult> IngestRecommendations(
@@ -222,6 +225,7 @@ public sealed class PhantomLibraryController : ControllerBase
 
     /// <summary>Returns queue + gostream-reachability status for the admin debug page.</summary>
     [HttpGet("Status")]
+    [Authorize(Policy = "RequiresElevation")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     public async Task<IActionResult> Status(CancellationToken ct = default)
     {
@@ -249,6 +253,7 @@ public sealed class PhantomLibraryController : ControllerBase
     /// Users with no stored row report <see cref="UserPrefs.Defaults"/>.
     /// </summary>
     [HttpGet("UserPrefs")]
+    [Authorize(Policy = "RequiresElevation")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     public async Task<IActionResult> ListUserPrefs(CancellationToken ct = default)
     {
@@ -271,6 +276,7 @@ public sealed class PhantomLibraryController : ControllerBase
 
     /// <summary>Upserts the preference row for the given user (admin sub-page).</summary>
     [HttpPost("UserPrefs/{userId}")]
+    [Authorize(Policy = "RequiresElevation")]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> UpsertUserPrefs(
