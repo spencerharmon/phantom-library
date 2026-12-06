@@ -42,7 +42,9 @@ public class PluginConfiguration : BasePluginConfiguration
     // Code-owned. Bump whenever source validation rules change (here or in gostream) so every
     // cached verdict — including the source of an already-materialised item — is re-checked.
     // sv15: gostream selects the requested film in multi-film packs and accepts 1-4 GB 1080p.
-    internal const string CurrentSourceValidationPolicyVersion = "sv15-movie-pack-title";
+    // sv16: sv15 verdicts were recorded while production gostream lacked that change (rolled back
+    //       2026-12-05); gostream 090b3359a1f7 carries it, so re-validate everything again.
+    internal const string CurrentSourceValidationPolicyVersion = "sv16-pack-select-live";
 
     private string _sourceValidationPolicyVersion = CurrentSourceValidationPolicyVersion;
     private string _allowedVideoContainers = "mkv";

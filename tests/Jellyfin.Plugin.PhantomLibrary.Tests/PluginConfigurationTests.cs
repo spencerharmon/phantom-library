@@ -23,7 +23,7 @@ public sealed class PluginConfigurationTests
         Assert.Equal(2, cfg.GostreamHeavyConcurrency);
         Assert.Equal(string.Empty, cfg.GostreamToken);
         Assert.Equal("MKV", cfg.AllowedVideoContainers);
-        Assert.Equal("sv15-movie-pack-title|containers:MKV", cfg.SourceValidationPolicyVersion);
+        Assert.Equal("sv16-pack-select-live|containers:MKV", cfg.SourceValidationPolicyVersion);
     }
 
     [Fact]
@@ -56,7 +56,7 @@ public sealed class PluginConfigurationTests
         Assert.Equal(1, cfg.BulkMaterialiseRunningStaleMinutes);
         Assert.Equal(1, cfg.BulkMaterialiseWorkerCount);
         Assert.Equal(1, cfg.BulkMaterialiseMaxAttempts);
-        Assert.Equal("sv15-movie-pack-title|containers:MKV,MP4", cfg.SourceValidationPolicyVersion);
+        Assert.Equal("sv16-pack-select-live|containers:MKV,MP4", cfg.SourceValidationPolicyVersion);
         Assert.Equal(1, cfg.GostreamHeavyConcurrency);
         Assert.Equal("MKV,MP4", cfg.AllowedVideoContainers);
 

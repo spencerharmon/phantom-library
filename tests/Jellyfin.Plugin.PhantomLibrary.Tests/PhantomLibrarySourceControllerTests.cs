@@ -430,7 +430,7 @@ public sealed class PhantomLibrarySourceControllerTests : IDisposable
             validationTime,
             validationTime.AddHours(1),
             123,
-            "sv15-movie-pack-title|containers:MKV",
+            "sv16-pack-select-live|containers:MKV",
             1,
             "Movie.mkv",
             current.Size), CancellationToken.None);
@@ -489,7 +489,7 @@ public sealed class PhantomLibrarySourceControllerTests : IDisposable
             validationTime,
             validationTime.AddDays(7),
             123,
-            "sv15-movie-pack-title|containers:MKV",
+            "sv16-pack-select-live|containers:MKV",
             null,
             null,
             null), CancellationToken.None);
@@ -501,7 +501,7 @@ public sealed class PhantomLibrarySourceControllerTests : IDisposable
                 Reason = "target_episode_not_found",
                 FailedAt = validationTime,
                 RetryAfter = validationTime.AddDays(7),
-                ValidationPolicyVersion = "sv15-movie-pack-title|containers:MKV",
+                ValidationPolicyVersion = "sv16-pack-select-live|containers:MKV",
             },
             CancellationToken.None);
         var ctrl = BuildController(db, new[] { candidate });
