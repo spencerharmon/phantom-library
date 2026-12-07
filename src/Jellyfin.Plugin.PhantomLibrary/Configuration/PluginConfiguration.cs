@@ -44,7 +44,8 @@ public class PluginConfiguration : BasePluginConfiguration
     // sv15: gostream selects the requested film in multi-film packs and accepts 1-4 GB 1080p.
     // sv16: sv15 verdicts were recorded while production gostream lacked that change (rolled back
     //       2026-12-05); gostream 090b3359a1f7 carries it, so re-validate everything again.
-    internal const string CurrentSourceValidationPolicyVersion = "sv16-pack-select-live";
+    // sv17: original-language audio policy (non-English originals need English subs or a dub).
+    internal const string CurrentSourceValidationPolicyVersion = "sv17-original-language";
 
     private string _sourceValidationPolicyVersion = CurrentSourceValidationPolicyVersion;
     private string _allowedVideoContainers = "mkv";

@@ -1524,6 +1524,8 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
     private static bool IsPolicySensitiveFailureReason(string reason)
         => string.Equals(reason, "target_episode_not_found", StringComparison.Ordinal)
            || string.Equals(reason, "target_movie_not_found", StringComparison.Ordinal)
+           || string.Equals(reason, "no_original_audio", StringComparison.Ordinal)
+           || string.Equals(reason, "no_english_subtitle_or_dub", StringComparison.Ordinal)
            || string.Equals(reason, "no_valid_files", StringComparison.Ordinal)
            || string.Equals(reason, "fuse_path_missing", StringComparison.Ordinal)
            || string.Equals(reason, "no_english_audio", StringComparison.Ordinal)

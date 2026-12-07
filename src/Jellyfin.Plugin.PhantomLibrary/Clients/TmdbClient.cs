@@ -123,7 +123,8 @@ public sealed class TmdbClient : ITmdbClient
             dto.Tagline,
             string.IsNullOrWhiteSpace(imdb) ? null : imdb,
             dto.Budget,
-            dto.Revenue);
+            dto.Revenue,
+            dto.OriginalLanguage);
     }
 
     /// <inheritdoc/>
@@ -155,7 +156,8 @@ public sealed class TmdbClient : ITmdbClient
             dto.NumberOfSeasons ?? 0,
             dto.NumberOfEpisodes ?? 0,
             dto.OriginCountry ?? Array.Empty<string>(),
-            string.IsNullOrWhiteSpace(imdb) ? null : imdb);
+            string.IsNullOrWhiteSpace(imdb) ? null : imdb,
+            dto.OriginalLanguage);
     }
 
     /// <inheritdoc/>

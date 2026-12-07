@@ -545,6 +545,8 @@ public sealed class GostreamClient : IGostreamClient
             AudioTracks = body.AudioTracks ?? Array.Empty<GostreamAudioTrack>(),
             SelectedAudioIndex = body.SelectedAudioIndex,
             SelectedAudioLanguage = body.SelectedAudioLanguage,
+            SelectedSubtitleIndex = body.SelectedSubtitleIndex,
+            SelectedSubtitleLanguage = body.SelectedSubtitleLanguage,
             ValidationSessionId = body.ValidationSessionId,
             ValidationLeaseExpiresAt = body.ValidationLeaseExpiresAt,
         };
@@ -595,6 +597,8 @@ public sealed class GostreamClient : IGostreamClient
         [JsonPropertyName("audio_tracks")] public GostreamAudioTrack[]? AudioTracks { get; init; }
         [JsonPropertyName("selected_audio_index")] public int? SelectedAudioIndex { get; init; }
         [JsonPropertyName("selected_audio_language")] public string? SelectedAudioLanguage { get; init; }
+        [JsonPropertyName("selected_subtitle_index")] public int? SelectedSubtitleIndex { get; init; }
+        [JsonPropertyName("selected_subtitle_language")] public string? SelectedSubtitleLanguage { get; init; }
         [JsonPropertyName("validation_session_id")] public string? ValidationSessionId { get; init; }
         [JsonPropertyName("validation_lease_expires_at")] public DateTimeOffset? ValidationLeaseExpiresAt { get; init; }
     }

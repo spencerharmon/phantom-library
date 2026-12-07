@@ -113,6 +113,8 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddHostedService<MaterialiseInFlightSweeper>();
         // Re-verifies every materialised item's served source against the current validation policy.
         serviceCollection.AddHostedService<MaterialisedSourceAuditor>();
+        // Original-language policy: start playback on the original audio (+ English subtitles for foreign originals).
+        serviceCollection.AddHostedService<StreamSelectionApplier>();
         serviceCollection.AddSingleton<MaterialisationQueue>();
         serviceCollection.AddSingleton<IMaterialisationQueue>(sp => sp.GetRequiredService<MaterialisationQueue>());
         serviceCollection.AddHostedService(sp => sp.GetRequiredService<MaterialisationQueue>());

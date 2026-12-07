@@ -1259,6 +1259,10 @@ public sealed class Materialiser : IMaterialiser
         }
 
         var sessionId = Guid.NewGuid().ToString("N");
+        // Original-language policy (operator 2026-12-07): original audio required; non-English
+        // originals also need English subtitles or an English audio track. Falls back to the
+        // legacy English-audio requirement only when TMDB has no original language for the title.
+        var originalLanguage = await _externalIds.GetOriginalLanguageAsync(tmdbId, type, ct).ConfigureAwait(false);
         var request = new GostreamValidateRequest
         {
             Type = candidate.Request.Type,
@@ -1270,8 +1274,9 @@ public sealed class Materialiser : IMaterialiser
             Episode = candidate.Request.Episode,
             SeriesImdb = candidate.Request.SeriesImdb,
             Magnet = candidate.Request.Magnet,
-            RequiredAudioLanguages = RequiredAudioLanguages,
-            PreferredAudioLanguage = "eng",
+            RequiredAudioLanguages = originalLanguage is null ? RequiredAudioLanguages : System.Array.Empty<string>(),
+            PreferredAudioLanguage = originalLanguage is null ? "eng" : null,
+            OriginalLanguage = originalLanguage,
             AllowedVideoContainers = ToAllowedVideoContainers(cfg),
             ValidationSessionId = sessionId,
         };
@@ -1304,6 +1309,14 @@ public sealed class Materialiser : IMaterialiser
 
         sw.Stop();
         await PersistValidationResultAsync(candidate, tmdbId, imdb, type, season, episode, cfg, result, sw.Elapsed, ct).ConfigureAwait(false);
+        if (string.Equals(result.Status, "valid", StringComparison.OrdinalIgnoreCase) && result.SelectedAudioIndex.HasValue)
+        {
+            await StreamSelection.SaveAsync(_db, candidate.Magnet.InfoHash, new StreamSelection(
+                result.SelectedAudioIndex.Value,
+                originalLanguage is null || IsEnglish(originalLanguage) ? -1 : result.SelectedSubtitleIndex,
+                originalLanguage), ct).ConfigureAwait(false);
+        }
+
         return new CandidateValidation(candidate, result, result.ValidationSessionId ?? sessionId);
     }
 
@@ -1471,7 +1484,7 @@ public sealed class Materialiser : IMaterialiser
     }
 
     private static bool IsHardValidationReason(string reason)
-        => reason is "target_episode_not_found" or "target_movie_not_found" or "no_valid_files" or "container_not_allowed" or "no_english_audio" or "no_main_english_audio" or "audio_probe_unsupported_format" or "series_year_mismatch";
+        => reason is "target_episode_not_found" or "target_movie_not_found" or "no_original_audio" or "no_english_subtitle_or_dub" or "no_valid_files" or "container_not_allowed" or "no_english_audio" or "no_main_english_audio" or "audio_probe_unsupported_format" or "series_year_mismatch";
 
     private static string NormalizeValidationStatus(string? status)
     {
@@ -1551,7 +1564,12 @@ public sealed class Materialiser : IMaterialiser
                 GostreamAddResult result;
                 using (await _gostreamLimiter.AcquireAsync(ct).ConfigureAwait(false))
                 {
-                    result = await _gostream.AddAsync(validated.Request, ct).ConfigureAwait(false);
+                    var addOriginalLanguage = await _externalIds.GetOriginalLanguageAsync(tmdbId, type, ct).ConfigureAwait(false);
+                    result = await _gostream.AddAsync(
+                        addOriginalLanguage is null
+                            ? validated.Request
+                            : validated.Request with { OriginalLanguage = addOriginalLanguage, RequiredAudioLanguages = System.Array.Empty<string>(), PreferredAudioLanguage = null },
+                        ct).ConfigureAwait(false);
                 }
                 var fusePath = type == "movie"
                     ? GostreamPathResolver.ResolveMoviePath(result.FusePath)
@@ -1824,6 +1842,9 @@ public sealed class Materialiser : IMaterialiser
             }
         }
     }
+
+    private static bool IsEnglish(string language)
+        => language.Equals("en", StringComparison.OrdinalIgnoreCase) || language.Equals("eng", StringComparison.OrdinalIgnoreCase);
 
     private static string CandidateRejectReason(GostreamNoValidFilesException ex)
         => ex.Message.Contains("target_episode_not_found", StringComparison.OrdinalIgnoreCase)

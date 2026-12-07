@@ -97,6 +97,8 @@ public sealed record GostreamAddRequest
     public int? SelectedFileId { get; init; }
     public string? SelectedFilePath { get; init; }
     public string[]? RequiredAudioLanguages { get; init; }
+    /// <summary>TMDB original language (ISO 639-1). When set gostream applies the original-language audio policy.</summary>
+    public string? OriginalLanguage { get; init; }
     public string? PreferredAudioLanguage { get; init; }
     public string? ValidationSessionId { get; init; }
 }
@@ -122,6 +124,8 @@ public sealed record GostreamValidateRequest
     public string? SeriesImdb { get; init; }
     public required string Magnet { get; init; }
     public string[] RequiredAudioLanguages { get; init; } = System.Array.Empty<string>();
+    /// <summary>TMDB original language (ISO 639-1). When set gostream applies the original-language audio policy.</summary>
+    public string? OriginalLanguage { get; init; }
     public string? PreferredAudioLanguage { get; init; }
     public string[]? AllowedVideoContainers { get; init; }
     public required string ValidationSessionId { get; init; }
@@ -153,6 +157,8 @@ public sealed record GostreamValidateResult
     public System.Collections.Generic.IReadOnlyList<GostreamAudioTrack> AudioTracks { get; init; } = System.Array.Empty<GostreamAudioTrack>();
     public int? SelectedAudioIndex { get; init; }
     public string? SelectedAudioLanguage { get; init; }
+    public int? SelectedSubtitleIndex { get; init; }
+    public string? SelectedSubtitleLanguage { get; init; }
     public string? ValidationSessionId { get; init; }
     public System.DateTimeOffset? ValidationLeaseExpiresAt { get; init; }
 }

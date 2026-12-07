@@ -35,7 +35,8 @@ public sealed record TmdbMovieDetails(
     string? Tagline,
     string? ImdbId,
     int? Budget,
-    long? Revenue);
+    long? Revenue,
+    string? OriginalLanguage = null);
 
 /// <summary>TMDB series details. ImdbId requires append_to_response=external_ids.</summary>
 public sealed record TmdbSeriesDetails(
@@ -53,7 +54,8 @@ public sealed record TmdbSeriesDetails(
     int NumberOfSeasons,
     int NumberOfEpisodes,
     string[] OriginCountry,
-    string? ImdbId);
+    string? ImdbId,
+    string? OriginalLanguage = null);
 
 /// <summary>Single TMDB image entry.</summary>
 public sealed record TmdbImage(
@@ -206,6 +208,7 @@ internal sealed class TmdbMovieDetailsDto
     public string? ImdbId { get; set; }
     public int? Budget { get; set; }
     public long? Revenue { get; set; }
+    public string? OriginalLanguage { get; set; }
     public TmdbExternalIdsDto? ExternalIds { get; set; }
 }
 
@@ -225,6 +228,7 @@ internal sealed class TmdbSeriesDetailsDto
     public int? NumberOfSeasons { get; set; }
     public int? NumberOfEpisodes { get; set; }
     public string[]? OriginCountry { get; set; }
+    public string? OriginalLanguage { get; set; }
     public TmdbExternalIdsDto? ExternalIds { get; set; }
 }
 

@@ -104,4 +104,48 @@ public sealed class TmdbExternalIdResolver
         await _db.SetImdbIdAsync(tmdbId, type, imdbId, ct).ConfigureAwait(false);
         return imdbId;
     }
+
+    /// <summary>
+    /// TMDB original_language (ISO 639-1, e.g. "ja") of a movie or series, cached in plugin_meta.
+    /// Drives the original-language source policy. Null when TMDB cannot be reached / has none.
+    /// </summary>
+    /// <param name="tmdbId">TMDB id.</param>
+    /// <param name="type">"movie", or "series"/"episode" for a show.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The ISO 639-1 code, or null.</returns>
+    public async Task<string?> GetOriginalLanguageAsync(int tmdbId, string type, CancellationToken ct)
+    {
+        var kind = type == "movie" ? "movie" : "series";
+        var key = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"tmdb-original-language/v1/{kind}/{tmdbId}");
+        var cached = await _db.GetMetaAsync(key, ct).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(cached))
+        {
+            return cached;
+        }
+
+        string? lang = null;
+        try
+        {
+            lang = kind == "movie"
+                ? (await _tmdb.GetMovieAsync(tmdbId, null, ct).ConfigureAwait(false))?.OriginalLanguage
+                : (await _tmdb.GetSeriesAsync(tmdbId, null, ct).ConfigureAwait(false))?.OriginalLanguage;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "TMDB original_language lookup failed for {Kind}/{Tmdb}", kind, tmdbId);
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(lang))
+        {
+            lang = lang.Trim();
+            await _db.SetMetaAsync(key, lang, ct).ConfigureAwait(false);
+        }
+
+        return string.IsNullOrWhiteSpace(lang) ? null : lang;
+    }
 }

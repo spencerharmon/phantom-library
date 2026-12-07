@@ -789,6 +789,63 @@ public class MaterialiserTests : IDisposable
     }
 
     [Fact]
+    public async Task Materialise_NonEnglishOriginal_SendsOriginalLanguageAndStoresTrackSelection()
+    {
+        // Operator rule 2026-12-07: original-language audio required; non-English originals need
+        // English subtitles or a dub. Validation must carry TMDB's original language instead of the
+        // legacy English-audio requirement, and the chosen tracks are kept for playback.
+        using var db = await NewDbAsync();
+        await SeedMovieMetadataAsync(db, 42, "Yojimbo", 1961);
+        await db.SetMetaAsync("tmdb-original-language/v1/movie/42", "ja", CancellationToken.None);
+        const string hash = "ffffffffffffffffffffffffffffffff5ac0f587";
+        var source = new MagnetCandidate("magnet:?xt=urn:btih:" + hash, hash, 2L * 1024 * 1024 * 1024, 100, "prowlarr") { Title = "Yojimbo (1961) [1080p] [BluRay] [YTS.MX]" };
+        await db.UpsertSourceCandidatesAsync(42, "movie", -1, -1, "test", new[] { source }, "magnet_cache_builder", TimeSpan.FromHours(1), CancellationToken.None);
+        var validateRequests = new List<GostreamValidateRequest>();
+        GostreamAddRequest? added = null;
+        var (sut, _, _, _, _, cfg) = BuildSut(
+            db,
+            magnets: Array.Empty<MagnetCandidate>(),
+            gostreamSetup: g =>
+            {
+                g.Setup(x => x.ValidateAsync(It.IsAny<GostreamValidateRequest>(), It.IsAny<CancellationToken>()))
+                    .ReturnsAsync((GostreamValidateRequest req, CancellationToken _) =>
+                    {
+                        validateRequests.Add(req);
+                        return new GostreamValidateResult
+                        {
+                            Status = "valid",
+                            Hash = hash,
+                            SelectedFile = new GostreamSelectedFile { Id = 0, Path = "Yojimbo.1961.1080p.mp4", Size = 100 },
+                            SelectedAudioIndex = 1,
+                            SelectedAudioLanguage = "jpn",
+                            SelectedSubtitleIndex = 3,
+                            SelectedSubtitleLanguage = "eng",
+                            ValidationSessionId = req.ValidationSessionId,
+                        };
+                    });
+                g.Setup(x => x.AddAsync(It.IsAny<GostreamAddRequest>(), It.IsAny<CancellationToken>()))
+                    .ReturnsAsync((GostreamAddRequest req, CancellationToken _) =>
+                    {
+                        added = req;
+                        return new GostreamAddResult { StubPath = "/stub", FusePath = Path.Combine(_fuseMount, "Yojimbo_1961_5ac0f587.mkv"), Hash = hash, Size = 100 };
+                    });
+            });
+        cfg.SourceValidationParallelism = 1;
+        cfg.SourceValidationWindowSize = 1;
+        File.WriteAllText(Path.Combine(_fuseMount, "Yojimbo_1961_5ac0f587.mkv"), "x");
+
+        var outcome = await sut.MaterialiseAsync(42, "movie", null, null, MaterialiseTrigger.Manual, CancellationToken.None);
+
+        Assert.Equal(MaterialisationStatus.Success, outcome.Status);
+        var validated = Assert.Single(validateRequests);
+        Assert.Equal("ja", validated.OriginalLanguage);
+        Assert.Empty(validated.RequiredAudioLanguages);
+        Assert.Equal("ja", added!.OriginalLanguage);
+        var selection = await StreamSelection.LoadAsync(db, hash, CancellationToken.None);
+        Assert.Equal(new StreamSelection(1, 3, "ja"), selection);
+    }
+
+    [Fact]
     public async Task Reverify_MaterialisedSourceStillValid_IsKept()
     {
         using var db = await NewDbAsync();
