@@ -100,6 +100,7 @@ public sealed class MagnetSelector : IDisposable
     private readonly ILogger<MagnetSelector> _logger;
     private readonly ILateIndexerResultSink? _lateSink;
     private readonly Swarm.BitmagnetClient? _bitmagnet;
+    private readonly bool _filterByReleaseTitle;
 
     // p13-parallel-indexer-search: past-budget indexer requests outlive the
     // probe that started them. They are bounded by the per-request timeout and
@@ -118,7 +119,7 @@ public sealed class MagnetSelector : IDisposable
         ILogger<MagnetSelector> logger,
         ILateIndexerResultSink lateSink,
         Swarm.BitmagnetClient bitmagnet)
-        : this(indexers, scorer, logger, () => Plugin.Instance?.Configuration ?? new PluginConfiguration(), titleRepair, lateSink, bitmagnet)
+        : this(indexers, scorer, logger, () => Plugin.Instance?.Configuration ?? new PluginConfiguration(), titleRepair, lateSink, bitmagnet, filterByReleaseTitle: true)
     {
     }
 
@@ -132,9 +133,11 @@ public sealed class MagnetSelector : IDisposable
         Func<PluginConfiguration> configProvider,
         IQueryTitleRepairSource? titleRepair = null,
         ILateIndexerResultSink? lateSink = null,
-        Swarm.BitmagnetClient? bitmagnet = null)
+        Swarm.BitmagnetClient? bitmagnet = null,
+        bool filterByReleaseTitle = false)
     {
         _bitmagnet = bitmagnet;
+        _filterByReleaseTitle = filterByReleaseTitle;
         _indexers = indexers ?? throw new ArgumentNullException(nameof(indexers));
         _scorer = scorer ?? throw new ArgumentNullException(nameof(scorer));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -544,7 +547,7 @@ public sealed class MagnetSelector : IDisposable
             return MagnetProbeResult.DefinitiveUnavailable();
         }
 
-        aggregated = await WithDhtSeedersAsync(aggregated, ct).ConfigureAwait(false);
+        aggregated = await WithDhtSeedersAsync(OnlyRequestedTitle(aggregated, query, type), ct).ConfigureAwait(false);
         var candidates = Rank(aggregated, type, season, episode, _configProvider(), fallbackLabel);
         if (candidates.Count == 0)
         {
@@ -610,6 +613,30 @@ public sealed class MagnetSelector : IDisposable
     /// has one. Indexer counts are routinely stale or inflated, and ranking on them picked
     /// near-dead swarms (2026-12: a "122 seeder" pack had 21 DHT seeders; a "17 seeder" episode 7).
     /// </summary>
+    /// <summary>
+    /// Drops releases of other titles (a spin-off sharing a prefix, multi-film packs): see
+    /// <see cref="ReleaseTitleMatcher"/>. Movies also reject a different year right after the title.
+    /// </summary>
+    internal List<IndexerCandidate> OnlyRequestedTitle(List<IndexerCandidate> candidates, IndexerQuery query, string type)
+    {
+        if (!_filterByReleaseTitle || string.IsNullOrWhiteSpace(query.Title))
+        {
+            return candidates;
+        }
+
+        var kept = candidates
+            .Where(c => ReleaseTitleMatcher.Matches(c.Title, query.Title, type == "movie" ? query.Year : null))
+            .ToList();
+        if (kept.Count < candidates.Count)
+        {
+            _logger.LogInformation(
+                "Dropped {Dropped} of {Total} indexer results for {Type} \"{Title}\": release names another title",
+                candidates.Count - kept.Count, candidates.Count, type, query.Title);
+        }
+
+        return kept;
+    }
+
     internal async Task<List<IndexerCandidate>> WithDhtSeedersAsync(List<IndexerCandidate> candidates, CancellationToken ct)
     {
         if (_bitmagnet is null || !_bitmagnet.Enabled || candidates.Count == 0)
@@ -942,7 +969,7 @@ public sealed class MagnetSelector : IDisposable
                     continue;
                 }
 
-                var lateAggregated = await WithDhtSeedersAsync(Aggregate(all), requestCts.Token).ConfigureAwait(false);
+                var lateAggregated = await WithDhtSeedersAsync(OnlyRequestedTitle(Aggregate(all), run.Query, run.Type), requestCts.Token).ConfigureAwait(false);
                 var ranked = Rank(lateAggregated, run.Type, run.Season, run.Episode, _configProvider(), fallbackLabel);
                 if (ranked.Count == 0)
                 {

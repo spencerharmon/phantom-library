@@ -560,7 +560,17 @@ public sealed class Materialiser : IMaterialiser
         if (cached is not null)
         {
             var cachedCandidate = new MagnetCandidate(cached.Magnet, cached.InfoHash, cached.Size, cached.Seeders, cached.Indexer);
-            if (await IsCandidateAllowedAsync(magnetKey, cachedCandidate, ct).ConfigureAwait(false))
+            var cachedTitle = (await _db.ListSourceCandidatesAsync(tmdbId, type, sSentinel, eSentinel, cfg.SourcePickerPreset, includeExpired: true, ct).ConfigureAwait(false))
+                .FirstOrDefault(r => string.Equals(r.InfoHash, cached.InfoHash, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(r.Title))?.Title;
+            var cachedNamesTitle = cachedTitle is null || ReleaseTitleMatcher.Matches(cachedTitle, meta.Title, type == "movie" ? meta.Year : null);
+            if (!cachedNamesTitle)
+            {
+                _logger.LogWarning(
+                    "Cached magnet for {Type}/{Tmdb} s{Season}e{Episode} is a release of another title ({Release}); skipping it",
+                    type, tmdbId, season, episode, cachedTitle);
+            }
+
+            if (cachedNamesTitle && await IsCandidateAllowedAsync(magnetKey, cachedCandidate, ct).ConfigureAwait(false))
             {
                 await _db.UpsertSourceCandidatesAsync(
                     tmdbId,
@@ -684,6 +694,11 @@ public sealed class Materialiser : IMaterialiser
                 Title = sourceCandidate.Title,
             };
             if (string.IsNullOrWhiteSpace(magnet.Magnet) || !seen.Add(magnet.Magnet))
+            {
+                continue;
+            }
+
+            if (!ReleaseTitleMatcher.Matches(sourceCandidate.Title, meta.Title, type == "movie" ? meta.Year : null))
             {
                 continue;
             }
@@ -1660,14 +1675,35 @@ public sealed class Materialiser : IMaterialiser
             return MaterialisedSourceVerdict.Unknown;
         }
 
-        if (string.Equals(served.ValidationStatus, "valid", StringComparison.OrdinalIgnoreCase)
+        var servedMeta = await _db.GetTmdbMetadataAsync(row.TmdbId, row.Type == "movie" ? "movie" : "series", ct).ConfigureAwait(false);
+        var titleMismatch = servedMeta is not null
+            && !string.IsNullOrWhiteSpace(served.Title)
+            && !ReleaseTitleMatcher.Matches(served.Title, servedMeta.Title, row.Type == "movie" ? servedMeta.Year : null);
+
+        if (!titleMismatch
+            && string.Equals(served.ValidationStatus, "valid", StringComparison.OrdinalIgnoreCase)
             && string.Equals(served.ValidationPolicyVersion, cfg.SourceValidationPolicyVersion, StringComparison.Ordinal))
         {
             return MaterialisedSourceVerdict.Kept;
         }
 
         string? reason;
-        if (string.Equals(served.ValidationStatus, "invalid", StringComparison.OrdinalIgnoreCase)
+        if (titleMismatch)
+        {
+            reason = "title_mismatch";
+            await _db.MarkMagnetFailedAsync(
+                new MagnetFailureKey(row.TmdbId, await _externalIds.GetImdbIdAsync(row.TmdbId, row.Type == "episode" ? "series" : "movie", ct).ConfigureAwait(false), row.Type, season, episode, cfg.SourcePickerPreset, served.Magnet),
+                new MagnetFailureEntry
+                {
+                    InfoHash = served.InfoHash,
+                    Reason = reason,
+                    FailedAt = DateTimeOffset.UtcNow,
+                    RetryAfter = DateTimeOffset.UtcNow.AddDays(3650),
+                    ValidationPolicyVersion = cfg.SourceValidationPolicyVersion,
+                },
+                ct).ConfigureAwait(false);
+        }
+        else if (string.Equals(served.ValidationStatus, "invalid", StringComparison.OrdinalIgnoreCase)
             && string.Equals(served.ValidationPolicyVersion, cfg.SourceValidationPolicyVersion, StringComparison.Ordinal))
         {
             reason = served.ValidationReason;

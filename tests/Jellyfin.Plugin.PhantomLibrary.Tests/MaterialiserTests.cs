@@ -685,7 +685,7 @@ public class MaterialiserTests : IDisposable
         const string packHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa08079cb5";
         const string goodHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb5ac0f587";
         var pack = new MagnetCandidate("magnet:?xt=urn:btih:" + packHash, packHash, 362L * 1024 * 1024 * 1024, 13, "prowlarr") { Title = "IMDB TOP 101-150 BluRay 1080p" };
-        var good = new MagnetCandidate("magnet:?xt=urn:btih:" + goodHash, goodHash, 2L * 1024 * 1024 * 1024, 100, "prowlarr") { Title = "Test Movie (2001) [1080p]" };
+        var good = new MagnetCandidate("magnet:?xt=urn:btih:" + goodHash, goodHash, 2L * 1024 * 1024 * 1024, 100, "prowlarr") { Title = "Test Movie (2020) [1080p]" };
         await db.UpsertSourceCandidatesAsync(42, "movie", -1, -1, "test", new[] { pack, good }, "magnet_cache_builder", TimeSpan.FromHours(1), CancellationToken.None);
         var packFuse = Path.Combine(_fuseMount, "Test_Movie_2001_08079cb5.mkv");
         File.WriteAllText(packFuse, "x");
@@ -730,10 +730,62 @@ public class MaterialiserTests : IDisposable
         Assert.Equal(good.Magnet, addedMagnet);
         var after = await db.GetMaterialisedStateAsync(42, "movie", -1, -1, CancellationToken.None);
         Assert.EndsWith("_5ac0f587.mkv", after!.FusePath, StringComparison.Ordinal);
-        var rows = await db.ListSourceCandidatesAsync(42, "movie", -1, -1, "test", includeExpired: true, CancellationToken.None);
-        var packRow = Assert.Single(rows, r => r.InfoHash == packHash);
-        Assert.Equal("invalid", packRow.ValidationStatus);
-        Assert.Equal(cfg.SourceValidationPolicyVersion, packRow.ValidationPolicyVersion);
+        // The pack names no "Test Movie": it is rejected as another title before any re-validation,
+        // and never offered again for this item.
+        var again = await sut.MaterialiseAsync(42, "movie", null, null, MaterialiseTrigger.Manual, CancellationToken.None);
+        Assert.Equal(MaterialisationStatus.Duplicate, again.Status);
+    }
+
+    [Fact]
+    public async Task Reverify_ServedReleaseOfAnotherTitle_IsReplacedEvenWhenValid()
+    {
+        // 2026-12: Adventure Time S01E04 served "Adventure Time Side Quests S01E04" — a valid file
+        // of another show. A valid validation verdict must not keep a release of another title.
+        using var db = await NewDbAsync();
+        await SeedMovieMetadataAsync(db, 42, "Yojimbo", 1961);
+        const string wrongHash = "dddddddddddddddddddddddddddddddd08079cb5";
+        const string rightHash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee5ac0f587";
+        var wrong = new MagnetCandidate("magnet:?xt=urn:btih:" + wrongHash, wrongHash, 9L * 1024 * 1024 * 1024, 13, "prowlarr") { Title = "IMDB TOP 101-150 BluRay 1080p x265 10bit MNHD-FRDS" };
+        var right = new MagnetCandidate("magnet:?xt=urn:btih:" + rightHash, rightHash, 2L * 1024 * 1024 * 1024, 100, "prowlarr") { Title = "Yojimbo (1961) [1080p] [BluRay] [YTS.MX]" };
+        await db.UpsertSourceCandidatesAsync(42, "movie", -1, -1, "test", new[] { wrong, right }, "magnet_cache_builder", TimeSpan.FromHours(1), CancellationToken.None);
+        var wrongFuse = Path.Combine(_fuseMount, "Yojimbo_1961_08079cb5.mkv");
+        File.WriteAllText(wrongFuse, "x");
+        await db.InsertMaterialisedStateAsync(42, "movie", -1, -1, "/stub/wrong", wrongFuse, CancellationToken.None);
+        var validatedMagnets = new List<string>();
+        string? addedMagnet = null;
+        var (sut, _, _, _, _, cfg) = BuildSut(
+            db,
+            magnets: Array.Empty<MagnetCandidate>(),
+            gostreamSetup: g =>
+            {
+                g.Setup(x => x.ValidateAsync(It.IsAny<GostreamValidateRequest>(), It.IsAny<CancellationToken>()))
+                    .ReturnsAsync((GostreamValidateRequest req, CancellationToken _) =>
+                    {
+                        validatedMagnets.Add(req.Magnet);
+                        return new GostreamValidateResult
+                        {
+                            Status = "valid",
+                            Hash = req.Magnet == wrong.Magnet ? wrongHash : rightHash,
+                            SelectedFile = new GostreamSelectedFile { Id = 0, Path = "film.mkv", Size = 100 },
+                            ValidationSessionId = req.ValidationSessionId,
+                        };
+                    });
+                g.Setup(x => x.AddAsync(It.IsAny<GostreamAddRequest>(), It.IsAny<CancellationToken>()))
+                    .ReturnsAsync((GostreamAddRequest req, CancellationToken _) =>
+                    {
+                        addedMagnet = req.Magnet;
+                        return new GostreamAddResult { StubPath = "/stub/right", FusePath = Path.Combine(_fuseMount, "Yojimbo_1961_5ac0f587.mkv"), Hash = rightHash, Size = 100 };
+                    });
+            });
+        cfg.SourceValidationParallelism = 1;
+        cfg.SourceValidationWindowSize = 1;
+        File.WriteAllText(Path.Combine(_fuseMount, "Yojimbo_1961_5ac0f587.mkv"), "x");
+        var row = await db.GetMaterialisedStateAsync(42, "movie", -1, -1, CancellationToken.None);
+
+        Assert.Equal(MaterialisedSourceVerdict.Replaced, await sut.ReverifyMaterialisedSourceAsync(row!, CancellationToken.None));
+        Assert.Equal(right.Magnet, addedMagnet);
+        Assert.DoesNotContain(wrong.Magnet, validatedMagnets);
+        Assert.EndsWith("_5ac0f587.mkv", (await db.GetMaterialisedStateAsync(42, "movie", -1, -1, CancellationToken.None))!.FusePath, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -742,7 +794,7 @@ public class MaterialiserTests : IDisposable
         using var db = await NewDbAsync();
         await SeedMovieMetadataAsync(db, 42);
         const string hash = "cccccccccccccccccccccccccccccccc12345678";
-        var source = new MagnetCandidate("magnet:?xt=urn:btih:" + hash, hash, 3L * 1024 * 1024 * 1024, 50, "prowlarr") { Title = "Test Movie 2001 1080p" };
+        var source = new MagnetCandidate("magnet:?xt=urn:btih:" + hash, hash, 3L * 1024 * 1024 * 1024, 50, "prowlarr") { Title = "Test Movie 2020 1080p" };
         await db.UpsertSourceCandidatesAsync(42, "movie", -1, -1, "test", new[] { source }, "magnet_cache_builder", TimeSpan.FromHours(1), CancellationToken.None);
         var fuse = Path.Combine(_fuseMount, "Test_Movie_2001_12345678.mkv");
         File.WriteAllText(fuse, "x");
@@ -783,7 +835,7 @@ public class MaterialiserTests : IDisposable
         // independent guess ran.
         using var db = await NewDbAsync();
         await SeedMovieMetadataAsync(db, 42);
-        var cachedRow = new MagnetCandidate("magnet:?xt=urn:btih:CACHED", "CACHED", 5L * 1024 * 1024 * 1024, 10, "cache") { Title = "Cached 1080p" };
+        var cachedRow = new MagnetCandidate("magnet:?xt=urn:btih:CACHED", "CACHED", 5L * 1024 * 1024 * 1024, 10, "cache") { Title = "Test Movie 2020 1080p Cached" };
         var wouldBeFreshGuess = new MagnetCandidate("magnet:?xt=urn:btih:GUESS", "GUESS", 8L * 1024 * 1024 * 1024, 50, "indexer") { Title = "Independent Guess 1080p" };
         await db.UpsertSourceCandidatesAsync(42, "movie", -1, -1, "test", new[] { cachedRow }, "magnet_cache_builder", TimeSpan.FromHours(1), CancellationToken.None);
         var validatedMagnets = new List<string>();
@@ -1032,7 +1084,7 @@ public class MaterialiserTests : IDisposable
             await cmd.ExecuteNonQueryAsync();
         }
 
-        var (sut, gostream, _, _, _, _) = BuildSut(db);
+        var (sut, gostream, _, _, _, _) = BuildSut(db, magnet: new MagnetCandidate("magnet:?xt=urn:btih:DEAD", "DEAD", 5L * 1024 * 1024 * 1024, 50, "test") { Title = "Test Show S01E01 1080p WEB-DL" });
 
         var outcome = await sut.MaterialiseAsync(200, "episode", 1, 1, MaterialiseTrigger.Manual, CancellationToken.None);
 
