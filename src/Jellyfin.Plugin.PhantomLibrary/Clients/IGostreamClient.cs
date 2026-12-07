@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -17,6 +18,9 @@ public interface IGostreamClient
 
     /// <summary>Releases/de-prioritises a validation lease for a losing candidate.</summary>
     Task ReleaseValidationAsync(GostreamValidationReleaseRequest request, CancellationToken ct);
+
+    /// <summary>Replaces gostream's pinned set (torrents kept loaded and connected); returns the pinned count.</summary>
+    Task<int> SetPinsAsync(IReadOnlyCollection<string> infoHashes, CancellationToken ct) => Task.FromResult(0);
 
     /// <summary>Removes a previously registered stub. 404 is swallowed; other failures throw.</summary>
     Task RemoveAsync(string stubPath, CancellationToken ct);

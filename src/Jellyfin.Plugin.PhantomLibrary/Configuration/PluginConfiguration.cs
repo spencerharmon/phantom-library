@@ -834,6 +834,13 @@ public class PluginConfiguration : BasePluginConfiguration
     public string SwarmHealthServiceUrl { get; set; }
 
     /// <summary>
+    /// GraphQL endpoint of the site's bitmagnet DHT crawler (e.g. http://bitmagnet.example.net:3333/graphql).
+    /// When set, source ranking uses bitmagnet's DHT seeder counts instead of indexer-reported
+    /// seeders (often stale or inflated). Empty disables the lookup.
+    /// </summary>
+    public string BitmagnetGraphqlUrl { get; set; } = string.Empty;
+
+    /// <summary>
     /// Phantom items removed by Jellyfin within one minute that count as a catalogue mass removal
     /// (logged as an ERROR and counted in phantom_catalogue_mass_removals_total).
     /// </summary>

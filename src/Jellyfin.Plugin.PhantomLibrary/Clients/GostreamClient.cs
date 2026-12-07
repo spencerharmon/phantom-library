@@ -202,6 +202,22 @@ public sealed class GostreamClient : IGostreamClient
         throw new GostreamBadRequestException($"gostream validation release {status}: {err}");
     }
 
+    public async Task<int> SetPinsAsync(IReadOnlyCollection<string> infoHashes, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(infoHashes);
+        var url = BuildUrl("/api/library/pins");
+        using var response = await PostJsonAsync(url, new { info_hashes = infoHashes }, ct).ConfigureAwait(false);
+        var status = (int)response.StatusCode;
+        if (status < 200 || status >= 300)
+        {
+            var err = await SafeReadErrorAsync(response, ct).ConfigureAwait(false);
+            throw new GostreamServerException(status, $"gostream pins {status}: {err}");
+        }
+
+        using var doc = await System.Text.Json.JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false), cancellationToken: ct).ConfigureAwait(false);
+        return doc.RootElement.TryGetProperty("pinned", out var p) && p.TryGetInt32(out var n) ? n : 0;
+    }
+
     public async Task RemoveAsync(string stubPath, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(stubPath))

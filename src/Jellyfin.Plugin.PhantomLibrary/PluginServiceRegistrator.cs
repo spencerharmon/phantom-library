@@ -151,6 +151,10 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
         // worker's resumable full-catalogue Peers score sweep.
         serviceCollection.AddSingleton<Swarm.IChannelScorePager, Swarm.JellyfinChannelScorePager>();
         serviceCollection.AddHostedService<SwarmHealthWorker>();
+        // DHT swarm sizes from bitmagnet for source ranking (inert while BitmagnetGraphqlUrl is empty).
+        serviceCollection.AddHttpClient<Swarm.BitmagnetClient>(c => c.Timeout = TimeSpan.FromSeconds(15));
+        // Keep materialised items' torrents pinned (loaded + connected) in gostream.
+        serviceCollection.AddHostedService<GostreamPinWorker>();
 
         // Catalogue-loss observability (2026-12-05): count/log Phantom items Jellyfin removes
         // (ERROR on a mass removal) and log 404s for item/playback requests, naming the Phantom

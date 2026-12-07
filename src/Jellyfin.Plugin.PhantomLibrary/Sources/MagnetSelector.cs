@@ -99,6 +99,7 @@ public sealed class MagnetSelector : IDisposable
     private readonly Func<PluginConfiguration> _configProvider;
     private readonly ILogger<MagnetSelector> _logger;
     private readonly ILateIndexerResultSink? _lateSink;
+    private readonly Swarm.BitmagnetClient? _bitmagnet;
 
     // p13-parallel-indexer-search: past-budget indexer requests outlive the
     // probe that started them. They are bounded by the per-request timeout and
@@ -115,8 +116,9 @@ public sealed class MagnetSelector : IDisposable
         QualityScorer scorer,
         IQueryTitleRepairSource titleRepair,
         ILogger<MagnetSelector> logger,
-        ILateIndexerResultSink lateSink)
-        : this(indexers, scorer, logger, () => Plugin.Instance?.Configuration ?? new PluginConfiguration(), titleRepair, lateSink)
+        ILateIndexerResultSink lateSink,
+        Swarm.BitmagnetClient bitmagnet)
+        : this(indexers, scorer, logger, () => Plugin.Instance?.Configuration ?? new PluginConfiguration(), titleRepair, lateSink, bitmagnet)
     {
     }
 
@@ -129,8 +131,10 @@ public sealed class MagnetSelector : IDisposable
         ILogger<MagnetSelector> logger,
         Func<PluginConfiguration> configProvider,
         IQueryTitleRepairSource? titleRepair = null,
-        ILateIndexerResultSink? lateSink = null)
+        ILateIndexerResultSink? lateSink = null,
+        Swarm.BitmagnetClient? bitmagnet = null)
     {
+        _bitmagnet = bitmagnet;
         _indexers = indexers ?? throw new ArgumentNullException(nameof(indexers));
         _scorer = scorer ?? throw new ArgumentNullException(nameof(scorer));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -540,6 +544,7 @@ public sealed class MagnetSelector : IDisposable
             return MagnetProbeResult.DefinitiveUnavailable();
         }
 
+        aggregated = await WithDhtSeedersAsync(aggregated, ct).ConfigureAwait(false);
         var candidates = Rank(aggregated, type, season, episode, _configProvider(), fallbackLabel);
         if (candidates.Count == 0)
         {
@@ -598,6 +603,29 @@ public sealed class MagnetSelector : IDisposable
         }
 
         return list;
+    }
+
+    /// <summary>
+    /// Replaces indexer-reported seeders with the DHT seeder count bitmagnet observed, where it
+    /// has one. Indexer counts are routinely stale or inflated, and ranking on them picked
+    /// near-dead swarms (2026-12: a "122 seeder" pack had 21 DHT seeders; a "17 seeder" episode 7).
+    /// </summary>
+    internal async Task<List<IndexerCandidate>> WithDhtSeedersAsync(List<IndexerCandidate> candidates, CancellationToken ct)
+    {
+        if (_bitmagnet is null || !_bitmagnet.Enabled || candidates.Count == 0)
+        {
+            return candidates;
+        }
+
+        var swarms = await _bitmagnet.LookupAsync(candidates.Select(c => c.InfoHash), ct).ConfigureAwait(false);
+        if (swarms.Count == 0)
+        {
+            return candidates;
+        }
+
+        return candidates
+            .Select(c => swarms.TryGetValue(c.InfoHash, out var s) ? c with { Seeders = s.Seeders } : c)
+            .ToList();
     }
 
     private List<MagnetCandidate> Rank(
@@ -914,7 +942,8 @@ public sealed class MagnetSelector : IDisposable
                     continue;
                 }
 
-                var ranked = Rank(Aggregate(all), run.Type, run.Season, run.Episode, _configProvider(), fallbackLabel);
+                var lateAggregated = await WithDhtSeedersAsync(Aggregate(all), requestCts.Token).ConfigureAwait(false);
+                var ranked = Rank(lateAggregated, run.Type, run.Season, run.Episode, _configProvider(), fallbackLabel);
                 if (ranked.Count == 0)
                 {
                     continue;
