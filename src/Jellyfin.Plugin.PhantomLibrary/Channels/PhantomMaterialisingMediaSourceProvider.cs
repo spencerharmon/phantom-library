@@ -342,6 +342,7 @@ public sealed class PhantomMaterialisingMediaSourceProvider : IMediaSourceProvid
 
         _logger.LogInformation("Phantom native-open resolved {Type}/{Tmdb} to {Path}", type, parsed.TmdbId, path);
         var source = await FuseMediaSourceAsync(path, parsed.Encode(), cancellationToken).ConfigureAwait(false);
+        await ApplyStreamSelectionAsync(source, existing, cancellationToken).ConfigureAwait(false);
         return new PhantomOpenedLiveStream(source);
     }
 
@@ -391,6 +392,52 @@ public sealed class PhantomMaterialisingMediaSourceProvider : IMediaSourceProvid
         return Diagnostics.PhantomFlowMetrics.CausePluginHostError;
     }
 
+
+    /// <summary>
+    /// First play of a just-materialised item streams through this live source, before the
+    /// per-user remembered selection exists, so Jellyfin falls back to the release's own default
+    /// flags — often a dub and its subtitles (2026-12: Twilight Zone played the Ukrainian dub and
+    /// tried to burn in Ukrainian subtitles, which fails for live sources: ffmpeg exit 254). Make
+    /// the original-language audio the default and pre-select no subtitle; the remembered selection
+    /// (StreamSelectionApplier) takes over for later plays.
+    /// </summary>
+    private async Task ApplyStreamSelectionAsync(MediaSourceInfo source, MaterialisedStateRow row, CancellationToken ct)
+    {
+        try
+        {
+            var hash = (await _db.GetMaterialisedSourceAsync(row, ct).ConfigureAwait(false))?.InfoHash;
+            if (string.IsNullOrWhiteSpace(hash))
+            {
+                return;
+            }
+
+            var selection = await Materialisation.StreamSelection.LoadAsync(_db, hash, ct).ConfigureAwait(false);
+            if (selection is null
+                || !source.MediaStreams.Any(s => s.Type == MediaStreamType.Audio && s.Index == selection.AudioStreamIndex))
+            {
+                return;
+            }
+
+            foreach (var stream in source.MediaStreams)
+            {
+                if (stream.Type == MediaStreamType.Audio)
+                {
+                    stream.IsDefault = stream.Index == selection.AudioStreamIndex;
+                }
+                else if (stream.Type == MediaStreamType.Subtitle)
+                {
+                    stream.IsDefault = false;
+                }
+            }
+
+            source.DefaultAudioStreamIndex = selection.AudioStreamIndex;
+            source.DefaultSubtitleStreamIndex = -1;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Applying the original-language track selection to the live source for {Path} failed", source.Path);
+        }
+    }
 
     private bool IsConfiguredGostreamPath(string? path, string kind)
     {

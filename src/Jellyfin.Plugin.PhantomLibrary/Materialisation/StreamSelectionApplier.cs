@@ -35,6 +35,8 @@ public sealed class StreamSelectionApplier : IHostedService, IDisposable
     private readonly IUserManager _userManager;
     private readonly IUserDataManager _userData;
     private readonly ILogger<StreamSelectionApplier> _logger;
+    private readonly IMaterialiser _materialiser;
+    private readonly SemaphoreSlim _runLock = new(1, 1);
     private CancellationTokenSource? _cts;
     private Task? _loop;
 
@@ -44,8 +46,10 @@ public sealed class StreamSelectionApplier : IHostedService, IDisposable
     /// <param name="userManager">User manager.</param>
     /// <param name="userData">User data manager.</param>
     /// <param name="logger">Logger.</param>
-    public StreamSelectionApplier(PhantomDb db, ILibraryManager libraryManager, IUserManager userManager, IUserDataManager userData, ILogger<StreamSelectionApplier> logger)
+    /// <param name="materialiser">Materialiser whose finished materialisations trigger an immediate pass.</param>
+    public StreamSelectionApplier(PhantomDb db, ILibraryManager libraryManager, IUserManager userManager, IUserDataManager userData, ILogger<StreamSelectionApplier> logger, IMaterialiser materialiser)
     {
+        _materialiser = materialiser ?? throw new ArgumentNullException(nameof(materialiser));
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _libraryManager = libraryManager ?? throw new ArgumentNullException(nameof(libraryManager));
         _userManager = userManager ?? throw new ArgumentNullException(nameof(userManager));
@@ -58,12 +62,14 @@ public sealed class StreamSelectionApplier : IHostedService, IDisposable
     {
         _cts = new CancellationTokenSource();
         _loop = Task.Run(() => RunAsync(_cts.Token), CancellationToken.None);
+        _materialiser.LifecycleChanged += OnLifecycleChanged;
         return Task.CompletedTask;
     }
 
     /// <inheritdoc />
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        _materialiser.LifecycleChanged -= OnLifecycleChanged;
         if (_cts is null || _loop is null)
         {
             return;
@@ -80,7 +86,34 @@ public sealed class StreamSelectionApplier : IHostedService, IDisposable
     }
 
     /// <inheritdoc />
-    public void Dispose() => _cts?.Dispose();
+    public void Dispose()
+    {
+        _cts?.Dispose();
+        _runLock.Dispose();
+    }
+
+    // Apply as soon as a materialisation finishes so the remembered selection is in place before
+    // the user's next PlaybackInfo (a retry or the next episode), not up to one interval later.
+    private void OnLifecycleChanged(object? sender, MaterialisationLifecycleEvent e)
+    {
+        if (e.Phase != MaterialisationLifecyclePhase.Finished || e.Outcome?.Status != MaterialisationStatus.Success || _cts is null)
+        {
+            return;
+        }
+
+        var ct = _cts.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await ApplyAllAsync(ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Immediate track-selection pass after materialisation failed");
+            }
+        }, CancellationToken.None);
+    }
 
     private async Task RunAsync(CancellationToken ct)
     {
@@ -107,6 +140,19 @@ public sealed class StreamSelectionApplier : IHostedService, IDisposable
     }
 
     internal async Task<int> ApplyAllAsync(CancellationToken ct)
+    {
+        await _runLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await ApplyAllCoreAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _runLock.Release();
+        }
+    }
+
+    private async Task<int> ApplyAllCoreAsync(CancellationToken ct)
     {
         var cfg = Plugin.Instance?.Configuration ?? new PluginConfiguration();
         var applied = 0;
