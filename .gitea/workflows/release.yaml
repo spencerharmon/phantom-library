@@ -31,7 +31,7 @@ on:
 jobs:
   release:
     name: package + publish release
-    runs-on: [k8s]
+    runs-on: [home-one]
     defaults:
       run:
         shell: bash

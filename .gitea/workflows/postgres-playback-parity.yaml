@@ -8,12 +8,12 @@ on:
       runner_label:
         description: 'Runner label (an owned disposable runner may isolate a manual CI check)'
         required: false
-        default: k8s
+        default: home-one
         type: string
 
 jobs:
   playback:
-    runs-on: ["${{ inputs.runner_label || 'k8s' }}"]
+    runs-on: ["${{ inputs.runner_label || 'home-one' }}"]
     timeout-minutes: 45
     container:
       image: mcr.microsoft.com/dotnet/sdk:9.0.305-noble

@@ -93,7 +93,7 @@ print('Regression red/green: original checkout-first rejected; '
 directory = Path(sys.argv[1])
 workflows = sorted([*directory.glob('*.yml'), *directory.glob('*.yaml')])
 assert workflows, 'no Gitea workflows found'
-supported = {'ubuntu-latest', 'k8s'}
+supported = {'ubuntu-latest', 'k8s', 'home-one'}
 failures = 0
 job_count = 0
 for path in workflows:

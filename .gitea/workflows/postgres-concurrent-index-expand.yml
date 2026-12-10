@@ -7,7 +7,7 @@ on:
 
 jobs:
   concurrent-index-expand:
-    runs-on: ubuntu-latest
+    runs-on: home-one
     timeout-minutes: 15
     container:
       image: mcr.microsoft.com/dotnet/sdk:9.0.305-noble

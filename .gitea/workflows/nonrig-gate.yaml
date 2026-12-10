@@ -41,7 +41,7 @@ on:
 jobs:
   nonrig-build-test:
     name: nonrig build + test
-    runs-on: ubuntu-latest
+    runs-on: home-one
     defaults:
       run:
         shell: bash

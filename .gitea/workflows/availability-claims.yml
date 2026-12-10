@@ -8,11 +8,11 @@ on:
       runner_label:
         description: Owned integration runner label
         required: false
-        default: k8s
+        default: home-one
         type: string
 jobs:
   claims:
-    runs-on: ["${{ inputs.runner_label || 'k8s' }}"]
+    runs-on: ["${{ inputs.runner_label || 'home-one' }}"]
     timeout-minutes: 60
     container:
       image: mcr.microsoft.com/dotnet/sdk:9.0.305-noble
