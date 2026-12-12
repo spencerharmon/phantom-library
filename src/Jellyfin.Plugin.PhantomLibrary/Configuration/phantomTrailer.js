@@ -160,21 +160,30 @@
         }
     }
 
-    function makeButton(itemId, trailer) {
+    /* Clone Jellyfin's own (hidden) Trailer button so ours gets the exact same
+     * size, colour and focus behaviour as the neighbouring Play button. */
+    function makeButton(itemId, trailer, template) {
         var btn;
-        try {
-            btn = document.createElement('button', { is: 'emby-button' });
+        if (template) {
+            btn = template.cloneNode(true);
+            btn.classList.remove('hide');
+            btn.classList.remove('btnPlayTrailer');
+        } else {
+            try {
+                btn = document.createElement('button', { is: 'emby-button' });
+            } catch (e) {
+                btn = document.createElement('button');
+            }
             btn.setAttribute('is', 'emby-button');
-        } catch (e) {
-            btn = document.createElement('button');
+            btn.className = 'button-flat detailButton emby-button';
+            btn.innerHTML = '<div class="detailButton-content">'
+                + '<span class="material-icons detailButton-icon theaters" aria-hidden="true"></span></div>';
         }
         btn.type = 'button';
-        btn.className = 'button-flat detailButton ' + BUTTON_CLASS;
+        btn.classList.add(BUTTON_CLASS);
         btn.title = 'Trailer';
         btn.setAttribute('aria-label', 'Play trailer');
         btn.setAttribute('data-phantom-item', itemId);
-        btn.innerHTML = '<div class="detailButton-content">'
-            + '<span class="material-icons detailButton-icon theaters" aria-hidden="true"></span></div>';
         btn.addEventListener('click', function (e) {
             e.preventDefault();
             e.stopPropagation();
@@ -183,12 +192,33 @@
         return btn;
     }
 
+    /* Watch only the details button row for Jellyfin toggling its own Trailer
+     * button, instead of every class change on the page. */
+    var rowObserver = null;
+    var observedRow = null;
+    function watchRow(row) {
+        if (observedRow === row) { return; }
+        if (rowObserver) { rowObserver.disconnect(); }
+        observedRow = row;
+        if (!row) { rowObserver = null; return; }
+        rowObserver = new MutationObserver(function () { scheduleRefresh(); });
+        rowObserver.observe(row, { attributes: true, attributeFilter: ['class'], subtree: true });
+    }
+
+    var scheduled = false;
+    function scheduleRefresh() {
+        if (scheduled) { return; }
+        scheduled = true;
+        window.setTimeout(function () { scheduled = false; refresh(); }, 250);
+    }
+
     var refreshing = false;
     function refresh() {
         var itemId = currentItemId();
         var page = itemId ? visibleDetailPage() : null;
         if (!itemId || !page) {
             removeButtons(null);
+            watchRow(null);
             return;
         }
         if (refreshing) { return; }
@@ -201,6 +231,7 @@
             var ours = row && row.querySelector('.' + BUTTON_CLASS + '[data-phantom-item="' + itemId + '"]');
             var native = row && row.querySelector('.btnPlayTrailer');
             var nativeVisible = native && !native.classList.contains('hide');
+            watchRow(row || null);
             if (!trailer || !row || nativeVisible) {
                 removeButtons(null);
                 return;
@@ -210,7 +241,7 @@
                 return;
             }
             removeButtons(null);
-            var btn = makeButton(itemId, trailer);
+            var btn = makeButton(itemId, trailer, native);
             if (native && native.parentNode === row) {
                 row.insertBefore(btn, native.nextSibling);
             } else {
@@ -226,19 +257,16 @@
             closeModal();
             window.setTimeout(refresh, 50);
         });
-        var scheduled = false;
         var observer = new MutationObserver(function (mutations) {
+            if (!currentItemId()) { return; }
             for (var i = 0; i < mutations.length; i++) {
                 var t = mutations[i].target;
                 if (t && t.closest && (t.closest('#' + MODAL_ID) || t.closest('.' + BUTTON_CLASS))) { continue; }
-                if (!scheduled) {
-                    scheduled = true;
-                    window.setTimeout(function () { scheduled = false; refresh(); }, 200);
-                }
+                scheduleRefresh();
                 return;
             }
         });
-        observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+        observer.observe(document.body, { childList: true, subtree: true });
     }
 
     if (document.readyState === 'loading') {
