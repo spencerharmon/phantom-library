@@ -287,6 +287,25 @@ public sealed class TmdbClient : ITmdbClient
             .ToList();
     }
 
+    /// <inheritdoc/>
+    public async Task<IReadOnlyList<TmdbVideo>> GetVideosAsync(bool isSeries, int tmdbId, string? languageCode, CancellationToken cancellationToken)
+    {
+        var endpoint = (isSeries ? "/tv/" : "/movie/") + tmdbId.ToString(CultureInfo.InvariantCulture) + "/videos";
+        var lang = string.IsNullOrWhiteSpace(languageCode) ? null : languageCode.Split('-')[0];
+        var include = lang is null || string.Equals(lang, "en", StringComparison.OrdinalIgnoreCase)
+            ? "en,null"
+            : lang + ",en,null";
+        var path = BuildPath(
+            endpoint,
+            null,
+            new[] { new KeyValuePair<string, string?>("include_video_language", include) });
+        var dto = await GetJsonAsync<TmdbVideosResponseDto>(path, cancellationToken, allow404: true).ConfigureAwait(false);
+        return (dto?.Results ?? Array.Empty<TmdbVideoDto>())
+            .Where(v => !string.IsNullOrWhiteSpace(v.Key) && !string.IsNullOrWhiteSpace(v.Site))
+            .Select(v => new TmdbVideo(v.Key!, v.Site!, v.Type ?? string.Empty, v.Official, v.Name, v.Iso6391, v.Size, v.PublishedAt))
+            .ToList();
+    }
+
     private async Task<string?> GetImdbIdAsync(string endpoint, CancellationToken cancellationToken)
     {
         var path = BuildPath(endpoint, null, null);

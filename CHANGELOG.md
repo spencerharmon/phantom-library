@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Trailer button on movie, series and season detail pages (phantom and
+  materialised items) when TMDB lists a YouTube trailer for the title. The
+  trailer plays in an overlay only when the user presses the button — never
+  automatically — and closes with the X, Escape or a click outside. No trailer
+  means no button, and Jellyfin's own Trailer button is used instead when the
+  item already has one. Looked up on demand per details page via
+  `GET /Plugins/PhantomLibrary/Trailer/{itemId}` (cached in-process; browse makes
+  no TMDB calls); `trailer.js` is bootstrapped by `badges.js`, so no new
+  `index.html` tag is needed.
 - Catalogue-loss observability. Every Phantom channel item Jellyfin removes is
   counted (`phantom_catalogue_items_removed_total{type}`); when removals in a
   minute reach `CatalogueMassRemovalThreshold` (default 100) an ERROR names the

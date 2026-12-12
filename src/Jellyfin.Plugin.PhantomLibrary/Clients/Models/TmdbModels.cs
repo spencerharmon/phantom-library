@@ -353,3 +353,32 @@ internal sealed class TmdbCollectionPartDto
     public string? Title { get; set; }
     public string? ReleaseDate { get; set; }
 }
+
+/// <summary>One entry of TMDB's <c>/movie|tv/{id}/videos</c> list.</summary>
+public sealed record TmdbVideo(
+    string Key,
+    string Site,
+    string Type,
+    bool Official,
+    string? Name,
+    string? Language,
+    int? Size,
+    string? PublishedAt);
+
+internal sealed class TmdbVideosResponseDto
+{
+    public TmdbVideoDto[]? Results { get; set; }
+}
+
+internal sealed class TmdbVideoDto
+{
+    [JsonPropertyName("iso_639_1")]
+    public string? Iso6391 { get; set; }
+    public string? Key { get; set; }
+    public string? Site { get; set; }
+    public string? Type { get; set; }
+    public bool Official { get; set; }
+    public string? Name { get; set; }
+    public int? Size { get; set; }
+    public string? PublishedAt { get; set; }
+}

@@ -88,4 +88,12 @@ public interface ITmdbClient
     /// null if the movie has no collection or is the last entry.
     /// </summary>
     Task<TmdbMovieDetails?> GetMovieCollectionSequelAsync(int movieTmdbId, string? languageCode, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Videos (trailers, teasers, clips) for a movie (<paramref name="isSeries"/> false) or
+    /// series via <c>/movie|tv/{id}/videos</c>, in <paramref name="languageCode"/> plus English
+    /// and language-neutral entries. Empty when TMDB has none / 404.
+    /// </summary>
+    Task<IReadOnlyList<TmdbVideo>> GetVideosAsync(bool isSeries, int tmdbId, string? languageCode, CancellationToken cancellationToken)
+        => Task.FromResult<IReadOnlyList<TmdbVideo>>(System.Array.Empty<TmdbVideo>());
 }

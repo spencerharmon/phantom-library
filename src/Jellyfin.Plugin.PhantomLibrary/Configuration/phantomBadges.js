@@ -719,3 +719,22 @@
     s.defer = true;
     (document.head || document.body || document.documentElement).appendChild(s);
 })();
+
+/* Trailer button: bootstrap trailer.js the same way as playerstats.js so the
+ * existing badges.js index.html injection ships it without a new tag. */
+(function () {
+    'use strict';
+    if (window.__phantomTrailerLoaded || document.getElementById('phantom-trailer-script')) return;
+    var src = '/Plugins/PhantomLibrary/trailer.js';
+    try {
+        var cur = document.currentScript && document.currentScript.src;
+        if (cur && /\/Plugins\/PhantomLibrary\/badges\.js(\?|$)/.test(cur)) {
+            src = cur.replace(/badges\.js(\?.*)?$/, 'trailer.js');
+        }
+    } catch (e) { /* keep root-relative default */ }
+    var s = document.createElement('script');
+    s.id = 'phantom-trailer-script';
+    s.src = src;
+    s.defer = true;
+    (document.head || document.body || document.documentElement).appendChild(s);
+})();

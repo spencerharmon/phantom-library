@@ -72,6 +72,7 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
         // server-side (PhantomLibraryPlayerStatsController). Stateless; per-call
         // cost is a few indexed reads + one bounded gostream GET.
         serviceCollection.AddSingleton<Playback.PlayerStatsService>();
+        serviceCollection.AddSingleton<TrailerService>();
 
         // Indexers — registered as IIndexerClient in the order Prowlarr → Torrentio.
         // p13-parallel-indexer-search: the discovered Prowlarr indexer list is a
