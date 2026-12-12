@@ -1,18 +1,23 @@
 /*
- * phantomTrailer.js — adds a "Trailer" button to movie / series / season
- * detail pages (phantom channel items and materialised library items) when
- * TMDB has a YouTube trailer for the title.
+ * phantomTrailer.js — gives movie / series / season items (phantom channel
+ * items and materialised library items) a Trailer when TMDB lists a YouTube
+ * trailer for the title.
+ *
+ * Instead of drawing its own button/player, it attaches the trailer to the item
+ * as a standard Jellyfin remote trailer (item.RemoteTrailers) when the details
+ * page loads the item. jellyfin-web then shows its own Trailer button and plays
+ * it in its built-in YouTube player with the normal player OSD (seek bar,
+ * pause, remote/gamepad controls) — identical on browser, mobile apps and TV.
  *
  * Loaded by badges.js (or directly via
  *   <script src="/Plugins/PhantomLibrary/trailer.js" defer></script>).
  *
  * Contract:
- *   - Nothing ever autoplays: the trailer only opens when the user presses
- *     the button.
- *   - No trailer -> no button. Jellyfin's own Trailer button wins when it is
- *     visible (item already has native trailers), so there is never a duplicate.
- *   - One GET /Plugins/PhantomLibrary/Trailer/{itemId} per details page view
- *     (memoised per item); nothing runs while browsing lists.
+ *   - Nothing autoplays: Jellyfin only plays the trailer when the user presses
+ *     its Trailer button.
+ *   - No trailer -> no button. Items that already have trailers are untouched.
+ *   - One GET /Plugins/PhantomLibrary/Trailer/{itemId} per item (memoised);
+ *     only item-detail loads (ApiClient.getItem) trigger it, never browsing.
  */
 (function () {
     'use strict';
@@ -20,9 +25,8 @@
     window.__phantomTrailerLoaded = true;
 
     var TAG = '[PhantomTrailer]';
-    var BUTTON_CLASS = 'phantomTrailerButton';
-    var MODAL_ID = 'phantomTrailerModal';
-    var STYLE_ID = 'phantomTrailerStyles';
+    var TYPES = { Movie: true, Series: true, Season: true };
+    var LOOKUP_WAIT_MS = 2500;
     var lookups = {};
 
     function log() {
@@ -39,234 +43,70 @@
         return null;
     }
 
-    function currentItemId() {
-        var hash = window.location.hash || '';
-        if (!/^#!?\/details\b/.test(hash) && hash.indexOf('/details?') < 0) { return null; }
-        var m = hash.match(/[?&]id=([0-9a-fA-F-]{32,36})/);
-        return m ? m[1].replace(/-/g, '').toLowerCase() : null;
-    }
-
-    function visibleDetailPage() {
-        var pages = document.querySelectorAll('.itemDetailPage');
-        for (var i = 0; i < pages.length; i++) {
-            if (!pages[i].classList.contains('hide')) { return pages[i]; }
-        }
-        return null;
-    }
-
-    function lookup(itemId) {
-        if (lookups[itemId]) { return lookups[itemId]; }
-        var api = getApiClient();
-        if (!api || typeof api.ajax !== 'function' || typeof api.getUrl !== 'function') {
-            return Promise.resolve(null);
-        }
+    function lookup(api, itemId) {
+        var id = String(itemId).replace(/-/g, '').toLowerCase();
+        if (lookups[id]) { return lookups[id]; }
         var p = Promise.resolve(api.ajax({
             type: 'GET',
-            url: api.getUrl('Plugins/PhantomLibrary/Trailer/' + itemId),
+            url: api.getUrl('Plugins/PhantomLibrary/Trailer/' + id),
             dataType: 'json'
         })).then(function (r) {
             var available = r && (r.Available || r.available);
             var key = r && (r.YouTubeKey || r.youTubeKey);
             if (!available || !key || !/^[A-Za-z0-9_-]{1,32}$/.test(key)) { return null; }
-            return { key: key, name: (r.Name || r.name || 'Trailer') };
+            return { key: key, name: (r.Name || r.name || null) };
         }).catch(function (e) {
-            log('lookup failed', itemId, e);
-            delete lookups[itemId];
+            log('lookup failed', id, e);
+            delete lookups[id];
             return null;
         });
-        lookups[itemId] = p;
+        lookups[id] = p;
         return p;
     }
 
-    function ensureStyles() {
-        if (document.getElementById(STYLE_ID)) { return; }
-        var s = document.createElement('style');
-        s.id = STYLE_ID;
-        s.textContent = [
-            '#' + MODAL_ID + '{position:fixed;inset:0;z-index:100000;background:rgba(0,0,0,.85);',
-            'display:flex;align-items:center;justify-content:center;flex-direction:column}',
-            '#' + MODAL_ID + ' .phantomTrailerFrame{width:min(92vw,calc(85vh*16/9));aspect-ratio:16/9;',
-            'border:0;background:#000;box-shadow:0 0 2em rgba(0,0,0,.6)}',
-            '#' + MODAL_ID + ' .phantomTrailerClose{position:absolute;top:max(1em,env(safe-area-inset-top));',
-            'right:1em;background:rgba(0,0,0,.6);color:#fff;border:0;border-radius:50%;width:2.6em;height:2.6em;',
-            'font-size:1.1em;cursor:pointer;display:flex;align-items:center;justify-content:center}',
-            '#' + MODAL_ID + ' .phantomTrailerLink{margin-top:.8em;color:#ccc;font-size:.85em}'
-        ].join('');
-        (document.head || document.documentElement).appendChild(s);
+    function hasTrailers(item) {
+        return !!(item.LocalTrailerCount || (item.RemoteTrailers && item.RemoteTrailers.length));
     }
 
-    function closeModal() {
-        var m = document.getElementById(MODAL_ID);
-        if (m && m.parentNode) { m.parentNode.removeChild(m); }
-        document.removeEventListener('keydown', onKeyDown, true);
-    }
-
-    function onKeyDown(e) {
-        if (e.key === 'Escape' || e.key === 'Backspace' || e.keyCode === 27 || e.keyCode === 10009) {
-            e.preventDefault();
-            e.stopPropagation();
-            closeModal();
-        }
-    }
-
-    function openModal(trailer) {
-        closeModal();
-        ensureStyles();
-        var modal = document.createElement('div');
-        modal.id = MODAL_ID;
-        modal.setAttribute('role', 'dialog');
-        modal.setAttribute('aria-label', trailer.name);
-
-        var frame = document.createElement('iframe');
-        frame.className = 'phantomTrailerFrame';
-        frame.title = trailer.name;
-        frame.allow = 'autoplay; encrypted-media; fullscreen; picture-in-picture';
-        frame.setAttribute('allowfullscreen', '');
-        frame.referrerPolicy = 'strict-origin-when-cross-origin';
-        frame.src = 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(trailer.key)
-            + '?autoplay=1&rel=0&playsinline=1';
-
-        var close = document.createElement('button');
-        close.type = 'button';
-        close.className = 'phantomTrailerClose';
-        close.setAttribute('aria-label', 'Close trailer');
-        close.innerHTML = '<span class="material-icons close" aria-hidden="true"></span>';
-        close.addEventListener('click', closeModal);
-
-        var link = document.createElement('a');
-        link.className = 'phantomTrailerLink';
-        link.href = 'https://www.youtube.com/watch?v=' + encodeURIComponent(trailer.key);
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
-        link.textContent = 'Open on YouTube';
-
-        modal.addEventListener('click', function (e) {
-            if (e.target === modal) { closeModal(); }
-        });
-        modal.appendChild(close);
-        modal.appendChild(frame);
-        modal.appendChild(link);
-        document.body.appendChild(modal);
-        document.addEventListener('keydown', onKeyDown, true);
-        close.focus();
-    }
-
-    function removeButtons(except) {
-        var existing = document.querySelectorAll('.' + BUTTON_CLASS);
-        for (var i = 0; i < existing.length; i++) {
-            if (existing[i] !== except && existing[i].parentNode) {
-                existing[i].parentNode.removeChild(existing[i]);
+    function enrich(api, item) {
+        if (!item || !item.Id || !TYPES[item.Type] || hasTrailers(item)) { return item; }
+        var timeout = new Promise(function (resolve) { window.setTimeout(resolve, LOOKUP_WAIT_MS, null); });
+        return Promise.race([lookup(api, item.Id), timeout]).then(function (trailer) {
+            if (trailer && !hasTrailers(item)) {
+                item.RemoteTrailers = [{
+                    Url: 'https://www.youtube.com/watch?v=' + trailer.key,
+                    Name: trailer.name || ((item.Name || '') + ' Trailer')
+                }];
+                log('trailer attached', item.Id, trailer.key);
             }
-        }
-    }
-
-    /* Clone Jellyfin's own (hidden) Trailer button so ours gets the exact same
-     * size, colour and focus behaviour as the neighbouring Play button. */
-    function makeButton(itemId, trailer, template) {
-        var btn;
-        if (template) {
-            btn = template.cloneNode(true);
-            btn.classList.remove('hide');
-            btn.classList.remove('btnPlayTrailer');
-        } else {
-            try {
-                btn = document.createElement('button', { is: 'emby-button' });
-            } catch (e) {
-                btn = document.createElement('button');
-            }
-            btn.setAttribute('is', 'emby-button');
-            btn.className = 'button-flat detailButton emby-button';
-            btn.innerHTML = '<div class="detailButton-content">'
-                + '<span class="material-icons detailButton-icon theaters" aria-hidden="true"></span></div>';
-        }
-        btn.type = 'button';
-        btn.classList.add(BUTTON_CLASS);
-        btn.title = 'Trailer';
-        btn.setAttribute('aria-label', 'Play trailer');
-        btn.setAttribute('data-phantom-item', itemId);
-        btn.addEventListener('click', function (e) {
-            e.preventDefault();
-            e.stopPropagation();
-            openModal(trailer);
+            return item;
         });
-        return btn;
     }
 
-    /* Watch only the details button row for Jellyfin toggling its own Trailer
-     * button, instead of every class change on the page. */
-    var rowObserver = null;
-    var observedRow = null;
-    function watchRow(row) {
-        if (observedRow === row) { return; }
-        if (rowObserver) { rowObserver.disconnect(); }
-        observedRow = row;
-        if (!row) { rowObserver = null; return; }
-        rowObserver = new MutationObserver(function () { scheduleRefresh(); });
-        rowObserver.observe(row, { attributes: true, attributeFilter: ['class'], subtree: true });
-    }
-
-    var scheduled = false;
-    function scheduleRefresh() {
-        if (scheduled) { return; }
-        scheduled = true;
-        window.setTimeout(function () { scheduled = false; refresh(); }, 250);
-    }
-
-    var refreshing = false;
-    function refresh() {
-        var itemId = currentItemId();
-        var page = itemId ? visibleDetailPage() : null;
-        if (!itemId || !page) {
-            removeButtons(null);
-            watchRow(null);
+    function patch() {
+        var api = getApiClient();
+        // Stay the OUTERMOST getItem wrapper: phantomKebab.js also wraps getItem
+        // and answers channel items from its cache without calling inner wrappers.
+        if (!api || typeof api.getItem !== 'function' || api.getItem.__phantomTrailer
+            || typeof api.ajax !== 'function' || typeof api.getUrl !== 'function') {
             return;
         }
-        if (refreshing) { return; }
-        refreshing = true;
-        lookup(itemId).then(function (trailer) {
-            refreshing = false;
-            if (currentItemId() !== itemId) { return; }
-            var livePage = visibleDetailPage();
-            var row = livePage && livePage.querySelector('.mainDetailButtons');
-            var ours = row && row.querySelector('.' + BUTTON_CLASS + '[data-phantom-item="' + itemId + '"]');
-            var native = row && row.querySelector('.btnPlayTrailer');
-            var nativeVisible = native && !native.classList.contains('hide');
-            watchRow(row || null);
-            if (!trailer || !row || nativeVisible) {
-                removeButtons(null);
-                return;
-            }
-            if (ours) {
-                removeButtons(ours);
-                return;
-            }
-            removeButtons(null);
-            var btn = makeButton(itemId, trailer, native);
-            if (native && native.parentNode === row) {
-                row.insertBefore(btn, native.nextSibling);
-            } else {
-                row.appendChild(btn);
-            }
-            log('trailer button added', itemId, trailer.key);
-        });
+        var originalGetItem = api.getItem;
+        var wrapped = function () {
+            return Promise.resolve(originalGetItem.apply(this, arguments)).then(function (item) {
+                return enrich(api, item);
+            });
+        };
+        wrapped.__phantomTrailer = true;
+        api.getItem = wrapped;
+        log('ApiClient.getItem patched');
     }
 
     function start() {
-        refresh();
-        window.addEventListener('hashchange', function () {
-            closeModal();
-            window.setTimeout(refresh, 50);
-        });
-        var observer = new MutationObserver(function (mutations) {
-            if (!currentItemId()) { return; }
-            for (var i = 0; i < mutations.length; i++) {
-                var t = mutations[i].target;
-                if (t && t.closest && (t.closest('#' + MODAL_ID) || t.closest('.' + BUTTON_CLASS))) { continue; }
-                scheduleRefresh();
-                return;
-            }
-        });
-        observer.observe(document.body, { childList: true, subtree: true });
+        patch();
+        window.addEventListener('hashchange', patch);
+        // ApiClient appears after login / server selection; keep checking cheaply.
+        window.setInterval(patch, 1000);
     }
 
     if (document.readyState === 'loading') {
