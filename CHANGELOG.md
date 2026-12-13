@@ -31,6 +31,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ProviderCollectionsMaxPages`, `ProviderCollectionsRefreshHours`.
   `CuratedHomeMaxRails` default 14 → 18. Membership is held in memory (no schema
   change); service shelves reappear a few minutes after a restart.
+- "Not yet available" channel folder (finishes p6-search-list-surface-split). Core's
+  channel refresh deletes every child of a parent that the parent's listing omits, so
+  catalogued titles with no confirmed source could never persist as Jellyfin items —
+  they were not searchable, and search-imported titles vanished on the next warmup.
+  Each channel root now ends with a "Not yet available" folder that holds exactly the
+  catalogued titles missing from the root (unprobed, unavailable, below the series
+  episode threshold, search-imported); the warmup walks it before the root so titles
+  that lose a source are re-parented into it (not deleted), and keeps titles that gained
+  one listed until the root walk re-parents them (user data preserved both ways).
+  **Off by default**: switch on with `POST /Plugins/PhantomLibrary/Admin/NotYetAvailableFolder?enabled=true`
+  (admin; stored in the shared phantom DB) only after every blue/green colour runs this
+  build — an older colour's root walk would delete the folder and its children each
+  warmup. The first walk creates Jellyfin items for the whole unprobed/unavailable
+  catalogue.
 - Full-page shelves. Every Home shelf has a "See all" link
   (`#/home?phantomShelf=<key>`) that shows the shelf's complete, uncapped
   membership as a paged grid (`GET /Plugins/PhantomLibrary/Shelves/Full`) with an

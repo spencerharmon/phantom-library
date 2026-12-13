@@ -1,10 +1,14 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.PhantomLibrary.Channels;
 using Jellyfin.Plugin.PhantomLibrary.Configuration;
 using MediaBrowser.Controller.Channels;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Querying;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -40,6 +44,8 @@ namespace Jellyfin.Plugin.PhantomLibrary.Scheduled;
 public sealed class ChannelBaseItemWarmupWorker : IHostedService, IDisposable
 {
     private readonly IChannelManager _channelManager;
+    private readonly ILibraryManager? _libraryManager;
+    private readonly Func<CancellationToken, Task<bool>> _folderEnabled;
     private readonly ILogger<ChannelBaseItemWarmupWorker> _logger;
     private readonly Func<PluginConfiguration> _configProvider;
     private Timer? _timer;
@@ -49,17 +55,28 @@ public sealed class ChannelBaseItemWarmupWorker : IHostedService, IDisposable
 
     public ChannelBaseItemWarmupWorker(
         IChannelManager channelManager,
+        ILibraryManager libraryManager,
+        State.PhantomDb db,
         ILogger<ChannelBaseItemWarmupWorker> logger)
-        : this(channelManager, logger, () => Plugin.Instance?.Configuration ?? new PluginConfiguration())
+        : this(
+            channelManager,
+            logger,
+            () => Plugin.Instance?.Configuration ?? new PluginConfiguration(),
+            libraryManager,
+            ct => SearchOnlyFolder.IsEnabledAsync(db, ct))
     {
     }
 
     internal ChannelBaseItemWarmupWorker(
         IChannelManager channelManager,
         ILogger<ChannelBaseItemWarmupWorker> logger,
-        Func<PluginConfiguration> configProvider)
+        Func<PluginConfiguration> configProvider,
+        ILibraryManager? libraryManager = null,
+        Func<CancellationToken, Task<bool>>? folderEnabled = null)
     {
+        _folderEnabled = folderEnabled ?? (_ => Task.FromResult(libraryManager is not null));
         _channelManager = channelManager ?? throw new ArgumentNullException(nameof(channelManager));
+        _libraryManager = libraryManager;
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _configProvider = configProvider ?? throw new ArgumentNullException(nameof(configProvider));
     }
@@ -131,30 +148,92 @@ public sealed class ChannelBaseItemWarmupWorker : IHostedService, IDisposable
     internal async Task<int> WarmAsync(CancellationToken ct)
     {
         var total = 0;
-        foreach (var channelId in new[] { ChannelIds.Movies, ChannelIds.Shows })
+        var folderEnabled = _libraryManager is not null && await _folderEnabled(ct).ConfigureAwait(false);
+        foreach (var (channelId, channelName, folderExternalId, leafType) in new[]
+        {
+            (ChannelIds.Movies, ChannelIds.MoviesName, PhantomMoviesChannel.SearchSyncFolderId, typeof(Movie)),
+            (ChannelIds.Shows, ChannelIds.ShowsName, PhantomShowsChannel.SearchSyncFolderId, typeof(Series)),
+        })
         {
             ct.ThrowIfCancellationRequested();
-            var query = new InternalItemsQuery
-            {
-                ChannelIds = new[] { channelId },
-                ParentId = Guid.Empty,   // channel root — parentItem resolves to the channel itself
-                EnableTotalRecordCount = false,
-            };
 
-            // ttfb-warmup-userless-root-churn: mark this flow as warmup so the
-            // channels emit the full canonical root, not the latest-only subset.
-            QueryResult<BaseItem> result;
-            using (ChannelWarmupScope.Enter())
+            // "Not yet available" folder first: titles that lost their source move into it
+            // (re-parented) before the root walk would delete them; titles that gained one are
+            // kept listed there until the root walk re-parents them (SearchOnlyFolder.IsKept).
+            // On the very first run the folder does not exist yet: the root walk creates it and
+            // the folder walk follows.
+            var folder = folderEnabled ? FindFolder(channelName, folderExternalId) : null;
+            if (folder is not null)
             {
-                result = await _channelManager
-                    .GetChannelItemsInternal(query, new Progress<double>(), ct)
-                    .ConfigureAwait(false);
+                total += await WalkFolderAsync(channelId, channelName, folder, leafType, ct).ConfigureAwait(false);
             }
 
-            total += result.Items.Count;
-            _logger.LogDebug("Channel {ChannelId} warmup wrapped {Count} root items", channelId, result.Items.Count);
+            total += await WalkRootAsync(channelId, ct).ConfigureAwait(false);
+
+            if (folderEnabled && folder is null && FindFolder(channelName, folderExternalId) is { } created)
+            {
+                total += await WalkFolderAsync(channelId, channelName, created, leafType, ct).ConfigureAwait(false);
+            }
         }
 
         return total;
+    }
+
+    private async Task<int> WalkRootAsync(Guid channelId, CancellationToken ct)
+    {
+        var query = new InternalItemsQuery
+        {
+            ChannelIds = new[] { channelId },
+            ParentId = Guid.Empty,   // channel root — parentItem resolves to the channel itself
+            EnableTotalRecordCount = false,
+        };
+
+        // ttfb-warmup-userless-root-churn: mark this flow as warmup so the
+        // channels emit the full canonical root, not the latest-only subset.
+        QueryResult<BaseItem> result;
+        using (ChannelWarmupScope.Enter())
+        {
+            result = await _channelManager
+                .GetChannelItemsInternal(query, new Progress<double>(), ct)
+                .ConfigureAwait(false);
+        }
+
+        _logger.LogDebug("Channel {ChannelId} warmup wrapped {Count} root items", channelId, result.Items.Count);
+        return result.Items.Count;
+    }
+
+    private BaseItem? FindFolder(string channelName, string folderExternalId)
+    {
+        if (_libraryManager is null)
+        {
+            return null;
+        }
+
+        var id = _libraryManager.GetNewItemId(folderExternalId + channelName + "16", typeof(Folder));
+        return _libraryManager.GetItemById(id) as Folder;
+    }
+
+    private async Task<int> WalkFolderAsync(Guid channelId, string channelName, BaseItem folder, Type leafType, CancellationToken ct)
+    {
+        var library = _libraryManager!;
+        var childIds = new HashSet<Guid>(library.GetItemIds(new InternalItemsQuery { ParentId = folder.Id }));
+        var query = new InternalItemsQuery
+        {
+            ChannelIds = new[] { channelId },
+            ParentId = folder.Id,
+            EnableTotalRecordCount = false,
+        };
+
+        QueryResult<BaseItem> result;
+        using (ChannelWarmupScope.Enter())
+        using (SearchOnlyFolder.EnterWalk(childIds, ext => library.GetNewItemId(ext + channelName + "16", leafType)))
+        {
+            result = await _channelManager
+                .GetChannelItemsInternal(query, new Progress<double>(), ct)
+                .ConfigureAwait(false);
+        }
+
+        _logger.LogDebug("Channel {ChannelId} warmup wrapped {Count} not-yet-available items", channelId, result.Items.Count);
+        return result.Items.Count;
     }
 }

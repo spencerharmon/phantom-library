@@ -170,7 +170,7 @@ public class PhantomShowsChannelTests : IDisposable
     [Fact]
     public async Task GetChannelItems_AllEmpty_ReturnsEmpty()
     {
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
         Assert.Empty(result.Items);
         Assert.Equal(0, result.TotalRecordCount);
     }
@@ -181,7 +181,7 @@ public class PhantomShowsChannelTests : IDisposable
         await SeedSeriesMetaAsync(1399, "Game of Thrones");
         await SeedAvailableEpisodeAsync(1399, 1, 1);
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         var item = Assert.Single(result.Items);
         Assert.Equal("series_1399", item.Id);
@@ -198,7 +198,7 @@ public class PhantomShowsChannelTests : IDisposable
         // Discovery row absent; only a materialised episode for the series.
         await _db.InsertMaterialisedStateAsync(1399, "episode", 1, 1, "/stub", "/fuse/ep.mkv", CancellationToken.None);
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         var item = Assert.Single(result.Items);
         Assert.Equal("series_1399", item.Id);
@@ -211,7 +211,7 @@ public class PhantomShowsChannelTests : IDisposable
         await _db.UpsertDiscoveryCacheAsync(1399, "series", CancellationToken.None);
         await _db.InsertMaterialisedStateAsync(1399, "episode", 1, 1, "/stub", "/fuse/ep.mkv", CancellationToken.None);
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         var item = Assert.Single(result.Items);
         Assert.Equal("series_1399", item.Id);
@@ -223,7 +223,7 @@ public class PhantomShowsChannelTests : IDisposable
         // Cold-cache miss: discovery row exists, tmdb_metadata absent.
         await _db.UpsertDiscoveryCacheAsync(777, "series", CancellationToken.None);
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         Assert.Empty(result.Items);
     }
@@ -232,12 +232,27 @@ public class PhantomShowsChannelTests : IDisposable
     public async Task GetChannelItems_FolderIdMalformed_ReturnsEmpty()
     {
         var q = new InternalChannelItemQuery { FolderId = "garbage" };
-        var result = await _channel.GetChannelItems(q, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(q, CancellationToken.None);
         Assert.Empty(result.Items);
     }
 
     [Fact]
-    public async Task GetChannelItems_SearchSyncFolder_IncludesSeriesBelowMinAvailableEpisodes()
+    public async Task Root_ListsNotYetAvailableFolderLast_OnlyWhenSwitchedOn()
+    {
+        await SeedSeriesMetaAsync(1400, "Visible Series");
+        await SeedAvailableEpisodeAsync(1400, 1, 1);
+
+        var off = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        Assert.DoesNotContain(off.Items, i => i.Id == PhantomShowsChannel.SearchSyncFolderId);
+
+        await SearchOnlyFolder.SetEnabledAsync(_db, true, CancellationToken.None);
+        var on = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        Assert.Equal(new[] { "series_1400", PhantomShowsChannel.SearchSyncFolderId }, on.Items.Select(i => i.Id));
+        Assert.Equal(SearchOnlyFolder.Name, on.Items[^1].Name);
+    }
+
+    [Fact]
+    public async Task GetChannelItems_NotYetAvailableFolder_HoldsSeriesBelowMinAvailableEpisodes()
     {
         // p6-search-list-surface-split: the browse LIST excludes a series
         // with zero available/materialised episodes, but the search/
@@ -248,17 +263,25 @@ public class PhantomShowsChannelTests : IDisposable
         await SeedSeriesMetaAsync(1400, "Visible Series");
         await SeedAvailableEpisodeAsync(1400, 1, 1);
 
-        var topLevel = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var topLevel = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
         Assert.Single(topLevel.Items);
         Assert.Equal("series_1400", topLevel.Items[0].Id);
 
-        var searchResult = await _channel.GetChannelItems(
+        var searchResult = await _channel.GetRootItemsForTest(
             new InternalChannelItemQuery { FolderId = PhantomShowsChannel.SearchSyncFolderId },
             CancellationToken.None);
 
-        Assert.Equal(2, searchResult.Items.Count);
-        Assert.Contains(searchResult.Items, i => i.Id == "series_1399");
-        Assert.Contains(searchResult.Items, i => i.Id == "series_1400");
+        // "Not yet available" folder: only the series missing from the root.
+        Assert.Equal("series_1399", Assert.Single(searchResult.Items).Id);
+
+        var parentedInFolder = Guid.NewGuid();
+        using (SearchOnlyFolder.EnterWalk(new HashSet<Guid> { parentedInFolder }, ext => ext == "series_1400" ? parentedInFolder : Guid.NewGuid()))
+        {
+            var walk = await _channel.GetRootItemsForTest(
+                new InternalChannelItemQuery { FolderId = PhantomShowsChannel.SearchSyncFolderId },
+                CancellationToken.None);
+            Assert.Equal(new[] { "series_1399", "series_1400" }, walk.Items.Select(i => i.Id).OrderBy(i => i, StringComparer.Ordinal));
+        }
     }
 
     // ----------------------------------------------------------------
@@ -274,7 +297,7 @@ public class PhantomShowsChannelTests : IDisposable
         await SeedAvailableEpisodeAsync(1399, 3, 1);
 
         var q = new InternalChannelItemQuery { FolderId = "series_1399" };
-        var result = await _channel.GetChannelItems(q, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(q, CancellationToken.None);
 
         Assert.Equal(3, result.Items.Count);
         Assert.Equal("season_1399_s01", result.Items[0].Id);
@@ -300,7 +323,7 @@ public class PhantomShowsChannelTests : IDisposable
         _tmdb.Setup(t => t.GetSeasonAsync(1399, 1, null, It.IsAny<CancellationToken>()))
             .ReturnsAsync(MakeSeasonDetails(1399, 1, 3));
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { FolderId = "series_1399" }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { FolderId = "series_1399" }, CancellationToken.None);
 
         var season = Assert.Single(result.Items);
         Assert.Equal("Season 1", season.Name);
@@ -321,7 +344,7 @@ public class PhantomShowsChannelTests : IDisposable
             .ReturnsAsync((TmdbSeriesDetails?)null);
 
         var q = new InternalChannelItemQuery { FolderId = "series_1399" };
-        var result = await _channel.GetChannelItems(q, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(q, CancellationToken.None);
 
         Assert.Empty(result.Items);
     }
@@ -341,7 +364,7 @@ public class PhantomShowsChannelTests : IDisposable
             .ReturnsAsync(MakeSeasonDetails(1399, 1, 3));
 
         var q = new InternalChannelItemQuery { FolderId = "season_1399_s01" };
-        var result = await _channel.GetChannelItems(q, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(q, CancellationToken.None);
 
         Assert.Equal(3, result.Items.Count);
         Assert.Equal("episode_1399_s01e01", result.Items[0].Id);
@@ -380,7 +403,7 @@ public class PhantomShowsChannelTests : IDisposable
             _tmdb.Setup(t => t.GetSeasonAsync(1399, season, null, It.IsAny<CancellationToken>()))
                 .ReturnsAsync(MakeSeasonDetails(1399, season, episodes));
             _db.ResetConnectionsOpenedForTests();
-            var result = await _channel.GetChannelItems(
+            var result = await _channel.GetRootItemsForTest(
                 new InternalChannelItemQuery { FolderId = $"season_1399_s{season:D2}" }, CancellationToken.None);
             Assert.Equal(episodes, result.Items.Count);
             return _db.ConnectionsOpenedForTests;
@@ -404,7 +427,7 @@ public class PhantomShowsChannelTests : IDisposable
         _tmdb.Setup(t => t.GetSeasonAsync(1399, 1, null, It.IsAny<CancellationToken>()))
             .ReturnsAsync(MakeSeasonDetails(1399, 1, 3));
 
-        var result = await _channel.GetChannelItems(
+        var result = await _channel.GetRootItemsForTest(
             new InternalChannelItemQuery { FolderId = "season_1399_s01" },
             CancellationToken.None);
 
@@ -430,10 +453,10 @@ public class PhantomShowsChannelTests : IDisposable
 
         // Confirm the premise: this series has zero available/materialised
         // episodes, so it is excluded from the top-level list.
-        var topLevel = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var topLevel = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
         Assert.Empty(topLevel.Items);
 
-        var result = await _channel.GetChannelItems(
+        var result = await _channel.GetRootItemsForTest(
             new InternalChannelItemQuery { FolderId = "season_1399_s01" },
             CancellationToken.None);
 
@@ -451,7 +474,7 @@ public class PhantomShowsChannelTests : IDisposable
         _tmdb.Setup(t => t.GetSeriesAsync(1399, null, It.IsAny<CancellationToken>()))
             .ReturnsAsync(MakeSeriesDetails(1399, 3));
 
-        var result = await _channel.GetChannelItems(
+        var result = await _channel.GetRootItemsForTest(
             new InternalChannelItemQuery { FolderId = "series_1399" },
             CancellationToken.None);
 
@@ -470,7 +493,7 @@ public class PhantomShowsChannelTests : IDisposable
         await _db.InsertMaterialisedStateAsync(1399, "episode", 1, 2, "/stub/e2", fusePath, CancellationToken.None);
 
         var q = new InternalChannelItemQuery { FolderId = "season_1399_s01" };
-        var result = await _channel.GetChannelItems(q, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(q, CancellationToken.None);
 
         var e1 = result.Items.First(i => i.Id == "episode_1399_s01e01");
         var e2 = result.Items.First(i => i.Id == "episode_1399_s01e02");
@@ -503,7 +526,7 @@ public class PhantomShowsChannelTests : IDisposable
             _db, _tmdb.Object, _splash, _state, _enumerator, encoder.Object,
             NullLogger<PhantomShowsChannel>.Instance);
 
-        var result = await channel.GetChannelItems(new InternalChannelItemQuery { FolderId = "season_1399_s01" }, CancellationToken.None);
+        var result = await channel.GetRootItemsForTest(new InternalChannelItemQuery { FolderId = "season_1399_s01" }, CancellationToken.None);
 
         Assert.Equal(3, result.Items.Count);
         Assert.Equal(
@@ -521,7 +544,7 @@ public class PhantomShowsChannelTests : IDisposable
         await _db.InsertMaterialisedStateAsync(1399, "episode", 1, 1, "/stub/e1", Path.Combine(_splashHome, "missing_s01e01.mkv"), CancellationToken.None);
 
         var q = new InternalChannelItemQuery { FolderId = "season_1399_s01" };
-        var result = await _channel.GetChannelItems(q, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(q, CancellationToken.None);
 
         var item = Assert.Single(result.Items);
         Assert.Contains("phantom", item.Tags);
@@ -540,7 +563,7 @@ public class PhantomShowsChannelTests : IDisposable
             .ReturnsAsync((TmdbSeasonDetails?)null);
 
         var q = new InternalChannelItemQuery { FolderId = "season_1399_s01" };
-        var result = await _channel.GetChannelItems(q, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(q, CancellationToken.None);
 
         var item = Assert.Single(result.Items);
         Assert.Equal("episode_1399_s01e01", item.Id);
@@ -555,7 +578,7 @@ public class PhantomShowsChannelTests : IDisposable
             .ReturnsAsync((TmdbSeasonDetails?)null);
 
         var q = new InternalChannelItemQuery { FolderId = "season_1399_s01" };
-        var result = await _channel.GetChannelItems(q, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(q, CancellationToken.None);
 
         Assert.Empty(result.Items);
     }
@@ -573,9 +596,9 @@ public class PhantomShowsChannelTests : IDisposable
         var other = Guid.NewGuid();
         await _db.AddHiddenItemAsync(hider, 1399, "series", CancellationToken.None);
 
-        var hiderResult = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = hider }, CancellationToken.None);
-        var otherResult = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = other }, CancellationToken.None);
-        var anonymousResult = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var hiderResult = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = hider }, CancellationToken.None);
+        var otherResult = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = other }, CancellationToken.None);
+        var anonymousResult = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         Assert.Empty(hiderResult.Items);
         Assert.Single(otherResult.Items);
@@ -597,7 +620,7 @@ public class PhantomShowsChannelTests : IDisposable
         await _db.AddHiddenItemAsync(hider, 1399, "series", CancellationToken.None);
 
         var q = new InternalChannelItemQuery { FolderId = "series_1399", UserId = hider };
-        var result = await _channel.GetChannelItems(q, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(q, CancellationToken.None);
 
         Assert.Empty(result.Items);
     }
@@ -613,9 +636,9 @@ public class PhantomShowsChannelTests : IDisposable
         var other = Guid.NewGuid();
         await _db.AddHiddenItemAsync(hider, 1399, "series", CancellationToken.None);
 
-        var hiderResult = await _channel.GetChannelItems(
+        var hiderResult = await _channel.GetRootItemsForTest(
             new InternalChannelItemQuery { FolderId = "series_1399", UserId = hider }, CancellationToken.None);
-        var otherResult = await _channel.GetChannelItems(
+        var otherResult = await _channel.GetRootItemsForTest(
             new InternalChannelItemQuery { FolderId = "series_1399", UserId = other }, CancellationToken.None);
 
         Assert.Empty(hiderResult.Items);
@@ -634,7 +657,7 @@ public class PhantomShowsChannelTests : IDisposable
         await _db.AddHiddenItemAsync(hider, 1399, "series", CancellationToken.None);
 
         var q = new InternalChannelItemQuery { FolderId = "season_1399_s01", UserId = hider };
-        var result = await _channel.GetChannelItems(q, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(q, CancellationToken.None);
 
         Assert.Empty(result.Items);
     }
@@ -650,9 +673,9 @@ public class PhantomShowsChannelTests : IDisposable
         var other = Guid.NewGuid();
         await _db.AddHiddenItemAsync(hider, 1399, "series", CancellationToken.None);
 
-        var hiderResult = await _channel.GetChannelItems(
+        var hiderResult = await _channel.GetRootItemsForTest(
             new InternalChannelItemQuery { FolderId = "season_1399_s01", UserId = hider }, CancellationToken.None);
-        var otherResult = await _channel.GetChannelItems(
+        var otherResult = await _channel.GetRootItemsForTest(
             new InternalChannelItemQuery { FolderId = "season_1399_s01", UserId = other }, CancellationToken.None);
 
         Assert.Empty(hiderResult.Items);
@@ -667,11 +690,11 @@ public class PhantomShowsChannelTests : IDisposable
         await SeedAvailableEpisodeAsync(1399, 1, 1);
         var userId = Guid.NewGuid();
         await _db.AddHiddenItemAsync(userId, 1399, "series", CancellationToken.None);
-        Assert.Empty((await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = userId }, CancellationToken.None)).Items);
+        Assert.Empty((await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = userId }, CancellationToken.None)).Items);
 
         await _db.RemoveHiddenItemAsync(userId, 1399, "series", CancellationToken.None);
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = userId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = userId }, CancellationToken.None);
         Assert.Single(result.Items);
     }
 
@@ -699,7 +722,7 @@ public class PhantomShowsChannelTests : IDisposable
             .ReturnsAsync(MakeSeasonDetails(1399, 1, 1));
 
         var q = new InternalChannelItemQuery { FolderId = "season_1399_s01" };
-        var before = await _channel.GetChannelItems(q, CancellationToken.None);
+        var before = await _channel.GetRootItemsForTest(q, CancellationToken.None);
         var beforeId = before.Items.Single().Id;
         Assert.Contains("phantom", before.Items.Single().Tags);
 
@@ -707,7 +730,7 @@ public class PhantomShowsChannelTests : IDisposable
         await File.WriteAllTextAsync(fusePath, "x", CancellationToken.None);
         await _db.InsertMaterialisedStateAsync(1399, "episode", 1, 1, "/stub", fusePath, CancellationToken.None);
 
-        var after = await _channel.GetChannelItems(q, CancellationToken.None);
+        var after = await _channel.GetRootItemsForTest(q, CancellationToken.None);
         var afterEpisode = after.Items.Single();
         Assert.Equal(beforeId, afterEpisode.Id);
         Assert.Equal("episode_1399_s01e01", afterEpisode.Id);
@@ -928,7 +951,7 @@ public class PhantomShowsChannelTests : IDisposable
         File.WriteAllText(fusePath, string.Empty);
         await _db.InsertMaterialisedStateAsync(1399, "episode", 1, 1, "/stub/e1", fusePath, CancellationToken.None);
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery(), CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery(), CancellationToken.None);
 
         Assert.DoesNotContain(result.Items, i => i.Id == "episode_1399_s01e01");
         Assert.All(result.Items, i => Assert.NotEqual(ChannelItemType.Media, i.Type));
@@ -952,7 +975,7 @@ public class PhantomShowsChannelTests : IDisposable
         using (ChannelWarmupScope.Enter())
         {
             Assert.Equal(ChannelWarmupScope.CacheKey, _channel.GetCacheKey(string.Empty));
-            result = await _channel.GetChannelItems(new InternalChannelItemQuery(), CancellationToken.None);
+            result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery(), CancellationToken.None);
         }
 
         Assert.NotEmpty(result.Items);
@@ -961,7 +984,7 @@ public class PhantomShowsChannelTests : IDisposable
 
         // 2026-12-05: outside the scope the userless root is ALSO the series root (never the
         // latest-episodes subset that made core delete every series BaseItem).
-        var userless = await _channel.GetChannelItems(new InternalChannelItemQuery(), CancellationToken.None);
+        var userless = await _channel.GetRootItemsForTest(new InternalChannelItemQuery(), CancellationToken.None);
         Assert.Equal(result.Items.Select(i => i.Id).OrderBy(i => i), userless.Items.Select(i => i.Id).OrderBy(i => i));
     }
 
@@ -993,11 +1016,11 @@ public class PhantomShowsChannelTests : IDisposable
         var noToken = Path.Combine(seasonDir, "Special Feature cccccccc.mkv");
         await File.WriteAllTextAsync(noToken, "x", CancellationToken.None);
 
-        var top = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var top = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
         var series = Assert.Single(top.Items, i => string.Equals(i.Name, "Variant Show", StringComparison.Ordinal));
-        var seasons = await _channel.GetChannelItems(new InternalChannelItemQuery { FolderId = series.Id }, CancellationToken.None);
+        var seasons = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { FolderId = series.Id }, CancellationToken.None);
         var season = Assert.Single(seasons.Items);
-        var episodes = await _channel.GetChannelItems(new InternalChannelItemQuery { FolderId = season.Id }, CancellationToken.None);
+        var episodes = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { FolderId = season.Id }, CancellationToken.None);
 
         Assert.Equal(2, episodes.Items.Count);
         var parsed = Assert.Single(episodes.Items, i => i.IndexNumber == 1);
@@ -1029,7 +1052,7 @@ public class PhantomShowsChannelTests : IDisposable
                 DateTimeOffset.UtcNow),
             CancellationToken.None);
 
-        var top = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var top = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         var series = Assert.Single(top.Items, i => string.Equals(i.Name, "56 Days From TMDB", StringComparison.Ordinal));
         Assert.Equal("series_99056001", series.Id);
@@ -1050,7 +1073,7 @@ public class PhantomShowsChannelTests : IDisposable
                 "https://img/p.jpg", "https://img/b.jpg", new[] { "Drama" }, null, 8.1, "56 Days", DateTimeOffset.UtcNow),
             CancellationToken.None);
 
-        var first = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var first = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
         Assert.Single(first.Items, i => i.Id == "series_99056001");
         Assert.Equal(99056001, await _db.GetGostreamPathTmdbAsync(Path.Combine(_enumerator.ShowsRootOverride!, "56_Days (2026)"), "series", CancellationToken.None));
 
@@ -1064,7 +1087,7 @@ public class PhantomShowsChannelTests : IDisposable
         var cold = new PhantomShowsChannel(_db, _tmdb.Object, _splash, _state, _enumerator,
             NullLogger<PhantomShowsChannel>.Instance, () => null);
         cold.SetConfigurationProviderForTests(() => new PluginConfiguration { CuratedRowsEnabled = false });
-        var second = await cold.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var second = await cold.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
         var series = Assert.Single(second.Items, i => i.Id == "series_99056001");
         Assert.Equal("Renamed", series.Name);
     }
@@ -1104,7 +1127,7 @@ public class PhantomShowsChannelTests : IDisposable
                 NullLogger<PhantomShowsChannel>.Instance, () => null);
             cold.SetConfigurationProviderForTests(() => new PluginConfiguration { CuratedRowsEnabled = false });
             _db.ResetConnectionsOpenedForTests();
-            var result = await cold.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+            var result = await cold.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
             var opened = _db.ConnectionsOpenedForTests;
             Assert.Equal(seriesCount, result.Items.Count(i => i.Id.StartsWith("series_", StringComparison.Ordinal)));
             return opened;
@@ -1126,19 +1149,19 @@ public class PhantomShowsChannelTests : IDisposable
         var episodePath = Path.Combine(seasonDir, "56_Days_S01E01_72a275d4.mkv");
         await File.WriteAllTextAsync(episodePath, "x", CancellationToken.None);
 
-        var top = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var top = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
         var series = Assert.Single(top.Items, i => string.Equals(i.Name, "56 Days", StringComparison.Ordinal));
         Assert.StartsWith("orphanseries_", series.Id, StringComparison.Ordinal);
         Assert.Equal(2026, series.ProductionYear);
         Assert.Contains("external", series.Tags);
 
-        var seasons = await _channel.GetChannelItems(new InternalChannelItemQuery { FolderId = series.Id }, CancellationToken.None);
+        var seasons = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { FolderId = series.Id }, CancellationToken.None);
         var season = Assert.Single(seasons.Items);
         Assert.Equal("Season 1", season.Name);
         Assert.StartsWith("orphanseason_", season.Id, StringComparison.Ordinal);
         Assert.Contains("external", season.Tags);
 
-        var episodes = await _channel.GetChannelItems(new InternalChannelItemQuery { FolderId = season.Id }, CancellationToken.None);
+        var episodes = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { FolderId = season.Id }, CancellationToken.None);
         var episode = Assert.Single(episodes.Items);
         Assert.StartsWith("orphanepisode_", episode.Id, StringComparison.Ordinal);
         Assert.Contains("external", episode.Tags);

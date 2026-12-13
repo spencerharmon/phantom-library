@@ -135,7 +135,7 @@ public class PhantomMoviesChannelTests : IDisposable
     [Fact]
     public async Task GetChannelItems_AllEmpty_ReturnsEmpty()
     {
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
         Assert.Empty(result.Items);
         Assert.Equal(0, result.TotalRecordCount);
     }
@@ -146,7 +146,7 @@ public class PhantomMoviesChannelTests : IDisposable
         await SeedMetaAsync(101, "Discovery Movie");
         await SeedAvailableMovieAsync(101);
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         Assert.Single(result.Items);
         var item = result.Items[0];
@@ -166,7 +166,7 @@ public class PhantomMoviesChannelTests : IDisposable
         File.WriteAllText(fusePath, string.Empty);
         await _db.InsertMaterialisedStateAsync(202, "movie", -1, -1, "/stub/x.mkv", fusePath, CancellationToken.None);
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         Assert.Single(result.Items);
         var item = result.Items[0];
@@ -201,7 +201,7 @@ public class PhantomMoviesChannelTests : IDisposable
             NullLogger<PhantomMoviesChannel>.Instance);
         channel.SetConfigurationProviderForTests(() => new Configuration.PluginConfiguration { CuratedRowsEnabled = false });
 
-        var result = await channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         Assert.Equal(3, result.Items.Count);
         Assert.Equal(
@@ -216,7 +216,7 @@ public class PhantomMoviesChannelTests : IDisposable
         await SeedMetaAsync(202, "Materialised Movie");
         await _db.InsertMaterialisedStateAsync(202, "movie", -1, -1, "/stub/x.mkv", Path.Combine(_moviesRoot, "missing-x.mkv"), CancellationToken.None);
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         var item = Assert.Single(result.Items);
         Assert.Equal("movie_202", item.Id);
@@ -237,7 +237,7 @@ public class PhantomMoviesChannelTests : IDisposable
         File.WriteAllText(fusePath, string.Empty);
         await _db.InsertMaterialisedStateAsync(42, "movie", -1, -1, "/stub", fusePath, CancellationToken.None);
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         var item = Assert.Single(result.Items);
         Assert.Equal("movie_42", item.Id);
@@ -255,14 +255,14 @@ public class PhantomMoviesChannelTests : IDisposable
         await SeedMetaAsync(99, "Stable Id Movie");
         await SeedAvailableMovieAsync(99);
 
-        var before = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var before = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
         var beforeId = before.Items.Single().Id;
 
         var fusePath = Path.Combine(_moviesRoot, "99.mkv");
         File.WriteAllText(fusePath, string.Empty);
         await _db.InsertMaterialisedStateAsync(99, "movie", -1, -1, "/stub", fusePath, CancellationToken.None);
 
-        var after = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var after = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
         var afterId = after.Items.Single().Id;
 
         Assert.Equal("movie_99", beforeId);
@@ -283,7 +283,7 @@ public class PhantomMoviesChannelTests : IDisposable
             .ReturnsAsync(new TmdbMovieDetails(4242, "Some Movie", "Some Movie", "overview", "/poster.jpg", null,
                 "2026-01-01", 8.1, 10, 100, new[] { "Drama" }, "Released", null, "tt4242", null, null));
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         var item = Assert.Single(result.Items);
         Assert.Equal("movie_4242", item.Id);
@@ -313,7 +313,7 @@ public class PhantomMoviesChannelTests : IDisposable
             .ReturnsAsync(new TmdbMovieDetails(1318447, "Apex", "Apex", "overview", "/poster.jpg", null,
                 "2026-01-01", 8.1, 10, 100, new[] { "Action" }, "Released", null, "tt1318447", null, null));
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         var item = Assert.Single(result.Items);
         Assert.Equal("movie_1318447", item.Id);
@@ -338,7 +338,7 @@ public class PhantomMoviesChannelTests : IDisposable
                 new TmdbSearchHit(1318447, "Apex", "Apex", "hit", null, null, "2026-01-01", 8.1, 10),
             });
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         var item = Assert.Single(result.Items);
         Assert.Equal("movie_1318447", item.Id);
@@ -361,7 +361,7 @@ public class PhantomMoviesChannelTests : IDisposable
                 new TmdbSearchHit(4243, "Discovery Copy", "Discovery Copy", "hit", null, null, "2020-01-01", 8.1, 10),
             });
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         var item = Assert.Single(result.Items, i => i.Id == "movie_4243");
         Assert.Equal(path, item.MediaSources[0].Path);
@@ -378,7 +378,7 @@ public class PhantomMoviesChannelTests : IDisposable
         _tmdb.Setup(t => t.SearchMoviesAsync("Some Unknown Movie", null, It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(Array.Empty<TmdbSearchHit>());
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         var item = Assert.Single(result.Items);
         Assert.StartsWith("orphan_", item.Id, StringComparison.Ordinal);
@@ -399,7 +399,7 @@ public class PhantomMoviesChannelTests : IDisposable
             .ReturnsAsync(new TmdbMovieDetails(1318447, "Apex", "Apex", "overview", "/poster.jpg", null,
                 "2026-01-01", 8.1, 10, 100, new[] { "Action" }, "Released", null, "tt1318447", null, null));
 
-        var first = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var first = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
         Assert.Equal("movie_1318447", Assert.Single(first.Items).Id);
         _tmdb.Verify(t => t.SearchMoviesAsync("Apex", 2026, It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
 
@@ -410,7 +410,7 @@ public class PhantomMoviesChannelTests : IDisposable
         var cold = new PhantomMoviesChannel(_db, _enumerator, _splash, _state, _tmdb.Object,
             NullLogger<PhantomMoviesChannel>.Instance);
         cold.SetConfigurationProviderForTests(() => new Configuration.PluginConfiguration { CuratedRowsEnabled = false });
-        var second = await cold.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var second = await cold.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
         Assert.Equal("movie_1318447", Assert.Single(second.Items).Id);
         _tmdb.Verify(t => t.SearchMoviesAsync("Apex", 2026, It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
     }
@@ -445,7 +445,7 @@ public class PhantomMoviesChannelTests : IDisposable
         GostreamFilesystemEnumerator.ResetForTests();
         _db.ResetConnectionsOpenedForTests();
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         Assert.Equal(FileCount, result.Items.Count);
         // No orphan should have needed a TMDB network round trip — every
@@ -472,7 +472,7 @@ public class PhantomMoviesChannelTests : IDisposable
         await _db.UpsertDiscoveryCacheAsync(1, "movie", CancellationToken.None);
 
         var q = new InternalChannelItemQuery { FolderId = "some-folder-id" };
-        var result = await _channel.GetChannelItems(q, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(q, CancellationToken.None);
 
         Assert.Empty(result.Items);
     }
@@ -485,7 +485,7 @@ public class PhantomMoviesChannelTests : IDisposable
         // warms it).
         await SeedAvailableMovieAsync(777);
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         Assert.Empty(result.Items);
     }
@@ -503,9 +503,9 @@ public class PhantomMoviesChannelTests : IDisposable
         var other = Guid.NewGuid();
         await _db.AddHiddenItemAsync(hider, 550, "movie", CancellationToken.None);
 
-        var hiderResult = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = hider }, CancellationToken.None);
-        var otherResult = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = other }, CancellationToken.None);
-        var anonymousResult = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var hiderResult = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = hider }, CancellationToken.None);
+        var otherResult = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = other }, CancellationToken.None);
+        var anonymousResult = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         Assert.Empty(hiderResult.Items);
         Assert.Single(otherResult.Items);
@@ -520,11 +520,11 @@ public class PhantomMoviesChannelTests : IDisposable
         await SeedAvailableMovieAsync(550);
         var userId = Guid.NewGuid();
         await _db.AddHiddenItemAsync(userId, 550, "movie", CancellationToken.None);
-        Assert.Empty((await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = userId }, CancellationToken.None)).Items);
+        Assert.Empty((await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = userId }, CancellationToken.None)).Items);
 
         await _db.RemoveHiddenItemAsync(userId, 550, "movie", CancellationToken.None);
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = userId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = userId }, CancellationToken.None);
         Assert.Single(result.Items);
     }
 
@@ -548,7 +548,7 @@ public class PhantomMoviesChannelTests : IDisposable
         var hider = Guid.NewGuid();
         await _db.AddHiddenItemAsync(hider, 4242, "movie", CancellationToken.None);
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = hider }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = hider }, CancellationToken.None);
 
         Assert.Empty(result.Items);
     }
@@ -686,7 +686,7 @@ public class PhantomMoviesChannelTests : IDisposable
         await SeedMetaAsync(203, "Available Only Movie");
         await SeedAvailableMovieAsync(203);
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery(), CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery(), CancellationToken.None);
 
         Assert.Contains(result.Items, i => i.Id == "movie_202");
         Assert.Contains(result.Items, i => i.Id == "movie_203");
@@ -710,7 +710,7 @@ public class PhantomMoviesChannelTests : IDisposable
         using (ChannelWarmupScope.Enter())
         {
             Assert.Equal(ChannelWarmupScope.CacheKey, _channel.GetCacheKey(string.Empty));
-            result = await _channel.GetChannelItems(new InternalChannelItemQuery(), CancellationToken.None);
+            result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery(), CancellationToken.None);
         }
 
         var ids = result.Items.Select(i => i.Id).ToList();
@@ -720,7 +720,7 @@ public class PhantomMoviesChannelTests : IDisposable
         // 2026-12-05: outside the scope the userless root is ALSO the full catalogue — a
         // latest-only subset made core delete every other channel BaseItem.
         Assert.Equal(string.Empty, _channel.GetCacheKey(string.Empty));
-        var userless = await _channel.GetChannelItems(new InternalChannelItemQuery(), CancellationToken.None);
+        var userless = await _channel.GetRootItemsForTest(new InternalChannelItemQuery(), CancellationToken.None);
         Assert.Equal(ids.OrderBy(i => i), userless.Items.Select(i => i.Id).OrderBy(i => i));
     }
 
@@ -748,34 +748,60 @@ public class PhantomMoviesChannelTests : IDisposable
         await SeedMetaAsync(301, "Never Materialised Movie");
         await SeedUnavailableMovieAsync(301);
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         Assert.Empty(result.Items);
     }
 
     [Fact]
-    public async Task GetChannelItems_SearchSyncFolder_IncludesUnavailablePhantomBadgedUnavailable()
+    public async Task GetChannelItems_NotYetAvailableFolder_HoldsOnlyTitlesMissingFromTheRoot_BadgedUnavailable()
     {
         await SeedMetaAsync(301, "Never Materialised Movie");
         await SeedUnavailableMovieAsync(301);
         await SeedMetaAsync(302, "Available Movie");
         await SeedAvailableMovieAsync(302);
 
-        var searchResult = await _channel.GetChannelItems(
+        var folder = await _channel.GetRootItemsForTest(
             new InternalChannelItemQuery { FolderId = PhantomMoviesChannel.SearchSyncFolderId },
             CancellationToken.None);
 
-        Assert.Equal(2, searchResult.Items.Count);
-        var unavailable = Assert.Single(searchResult.Items, i => i.Id == "movie_301");
+        // Disjoint from the root, so core never ping-pongs an item between the two parents.
+        var unavailable = Assert.Single(folder.Items);
+        Assert.Equal("movie_301", unavailable.Id);
         Assert.Contains("unavailable", unavailable.Tags);
-        var available = Assert.Single(searchResult.Items, i => i.Id == "movie_302");
-        Assert.DoesNotContain("unavailable", available.Tags);
 
         // And the root browse LIST must still exclude the unavailable one —
         // confirming the two emission paths are genuinely split.
-        var rootResult = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var rootResult = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
         Assert.DoesNotContain(rootResult.Items, i => i.Id == "movie_301");
         Assert.Contains(rootResult.Items, i => i.Id == "movie_302");
+
+        // During the warmup's folder walk, a now-available title still parented under the
+        // folder stays listed there so core re-parents it on the root walk instead of deleting it.
+        var parentedInFolder = Guid.NewGuid();
+        using (SearchOnlyFolder.EnterWalk(new HashSet<Guid> { parentedInFolder }, ext => ext == "movie_302" ? parentedInFolder : Guid.NewGuid()))
+        {
+            var walk = await _channel.GetRootItemsForTest(
+                new InternalChannelItemQuery { FolderId = PhantomMoviesChannel.SearchSyncFolderId },
+                CancellationToken.None);
+            Assert.Equal(new[] { "movie_301", "movie_302" }, walk.Items.Select(i => i.Id).OrderBy(i => i, StringComparer.Ordinal));
+        }
+    }
+
+    [Fact]
+    public async Task Root_ListsNotYetAvailableFolderLast_OnlyWhenSwitchedOn()
+    {
+        await SeedMetaAsync(550, "Fight Club");
+        await SeedAvailableMovieAsync(550);
+
+        var off = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        Assert.DoesNotContain(off.Items, i => i.Type == ChannelItemType.Folder);
+
+        await SearchOnlyFolder.SetEnabledAsync(_db, true, CancellationToken.None);
+        var on = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        Assert.Equal(new[] { "movie_550", PhantomMoviesChannel.SearchSyncFolderId }, on.Items.Select(i => i.Id));
+        Assert.Equal(SearchOnlyFolder.Name, on.Items[^1].Name);
+        Assert.Equal(ChannelItemType.Folder, on.Items[^1].Type);
     }
 
     [Fact]
@@ -789,7 +815,7 @@ public class PhantomMoviesChannelTests : IDisposable
         await SeedMetaAsync(550, "Fight Club");
         await SeedAvailableMovieAsync(550);
 
-        var result = await _channel.GetChannelItems(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
+        var result = await _channel.GetRootItemsForTest(new InternalChannelItemQuery { UserId = TestUserId }, CancellationToken.None);
 
         var movie = Assert.Single(result.Items);
         Assert.Equal("movie_550", movie.Id);

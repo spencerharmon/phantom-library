@@ -207,7 +207,7 @@ public sealed partial class PhantomShowsChannel
 
         if (string.Equals(query.FolderId, SearchSyncFolderId, StringComparison.Ordinal))
         {
-            return await GetSearchSyncItemsAsync(cancellationToken).ConfigureAwait(false);
+            return await GetSearchOnlyItemsAsync(userId, cancellationToken).ConfigureAwait(false);
         }
 
         // restore-latest-row-and-drop-folders: Guid.Empty + no FolderId is
@@ -236,6 +236,12 @@ public sealed partial class PhantomShowsChannel
             // p10-relevance-sort: default blended order comes from the DB query;
             // an explicit sort re-sorts the whole list.
             ChannelSortHelper.ApplyExplicitSort(flat, query.SortBy, query.SortDescending);
+
+            // "Not yet available" folder: always listed (last) so core keeps it and its series.
+            if (await SearchOnlyFolder.IsEnabledAsync(_db, cancellationToken).ConfigureAwait(false))
+            {
+                flat.Add(SearchOnlyFolder.FolderItem(SearchSyncFolderId));
+            }
 
             // home-shelves-web-shim: the channel root is ALWAYS the flat series
             // list now. Curated categories are surfaced as Netflix-style titled
@@ -627,6 +633,28 @@ public sealed partial class PhantomShowsChannel
         var rows = BuildCuratedRows(flat, config, rowSize);
         rows = await SwarmHealthRows.AppendHealthiestAsync(rows, flat, _db, "episode", config, rowSize, cancellationToken).ConfigureAwait(false);
         return rows.Concat(CuratedRows.BuildCollectionRows(flat, collections, isSeries: true, rowSize)).ToList();
+    }
+
+    /// <summary>
+    /// TV counterpart of the movie channel's "Not yet available" folder: catalogued series
+    /// not in the browse-visible root (unprobed, unavailable, below
+    /// <see cref="SeriesMinAvailableEpisodes"/>, or search-imported), plus visible ones the
+    /// warmup is moving back (<see cref="SearchOnlyFolder.IsKept"/>), minus the user's hidden.
+    /// </summary>
+    private async Task<ChannelItemResult> GetSearchOnlyItemsAsync(Guid userId, CancellationToken ct)
+    {
+        var visible = new HashSet<string>(
+            (await BuildTopLevelSeriesItemsAsync(userId, ct).ConfigureAwait(false)).Select(i => i.Id),
+            StringComparer.Ordinal);
+        var hidden = userId == Guid.Empty
+            ? (IReadOnlyCollection<int>)Array.Empty<int>()
+            : await _db.ListHiddenTmdbIdsAsync(userId, "series", ct).ConfigureAwait(false);
+        var all = await GetSearchSyncItemsAsync(ct).ConfigureAwait(false);
+        var items = all.Items
+            .Where(i => !visible.Contains(i.Id) || SearchOnlyFolder.IsKept(i.Id))
+            .Where(i => !(ChannelItemId.TryParse(i.Id, out var parsed) && parsed.TmdbId is int tmdb && hidden.Contains(tmdb)))
+            .ToList();
+        return new ChannelItemResult { Items = items, TotalRecordCount = items.Count };
     }
 
     /// <summary>

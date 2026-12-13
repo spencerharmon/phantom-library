@@ -49,6 +49,17 @@
     function log() { try { console.log.apply(console, [TAG].concat([].slice.call(arguments))); } catch (e) {} }
     function warn() { try { console.warn.apply(console, [TAG].concat([].slice.call(arguments))); } catch (e) {} }
 
+    /* jellyfin-web keeps several page instances in the DOM; only the one whose
+     * .page is not hidden is on screen. */
+    function homeContainer() {
+        var all = document.querySelectorAll(HOME_CONTAINER);
+        for (var i = 0; i < all.length; i++) {
+            var page = all[i].closest ? all[i].closest('.page') : null;
+            if (!page || !page.classList.contains('hide')) { return all[i]; }
+        }
+        return null;
+    }
+
     function getApiClient() {
         if (window.ApiClient) { return window.ApiClient; }
         if (window.connectionManager && window.connectionManager.currentApiClient) {
@@ -508,7 +519,7 @@
         toggle.setAttribute('aria-pressed', unavailable ? 'true' : 'false');
         toggle.addEventListener('click', function () {
             setIncludeUnavailable(!getIncludeUnavailable());
-            var live = document.querySelector(HOME_CONTAINER);
+            var live = homeContainer();
             if (live) { renderFull(live, key); }
         });
         header.appendChild(toggle);
@@ -592,7 +603,7 @@
 
     var reinjectTimer = null;
     function maybeInject() {
-        var container = document.querySelector(HOME_CONTAINER);
+        var container = homeContainer();
         var fullKey = currentFullKey();
         if (!container || !fullKey) { removeFull(); }
         if (!container) { return; }                       // not on Home
@@ -601,7 +612,7 @@
         fetchShelves().then(function (payload) {
             // Re-resolve the container: the SPA may have re-rendered Home while
             // the request was in flight.
-            var live = document.querySelector(HOME_CONTAINER);
+            var live = homeContainer();
             if (live) { render(live, payload); }
         }, function (err) {
             warn('shelves fetch failed', err);

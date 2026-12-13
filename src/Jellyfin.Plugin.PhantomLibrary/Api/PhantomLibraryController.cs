@@ -100,6 +100,31 @@ public sealed class PhantomLibraryController : ControllerBase
     }
 
     /// <summary>Synchronously materialise an item and return its outcome.</summary>
+    /// <summary>
+    /// Switches the channels' "Not yet available" folder on/off for every colour (shared
+    /// phantom DB). Turn on only once every colour runs a build that lists the folder.
+    /// </summary>
+    /// <param name="enabled">New state.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The resulting state.</returns>
+    [HttpPost("Admin/NotYetAvailableFolder")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult<object>> SetNotYetAvailableFolder([FromQuery] bool enabled, CancellationToken ct)
+    {
+        await Channels.SearchOnlyFolder.SetEnabledAsync(_db, enabled, ct).ConfigureAwait(false);
+        return Ok(new { Enabled = await Channels.SearchOnlyFolder.IsEnabledAsync(_db, ct).ConfigureAwait(false) });
+    }
+
+    /// <summary>Current state of the "Not yet available" folder switch.</summary>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The state.</returns>
+    [HttpGet("Admin/NotYetAvailableFolder")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult<object>> GetNotYetAvailableFolder(CancellationToken ct)
+        => Ok(new { Enabled = await Channels.SearchOnlyFolder.IsEnabledAsync(_db, ct).ConfigureAwait(false) });
+
     [HttpPost("Materialise/{itemId}")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]

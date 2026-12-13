@@ -156,7 +156,7 @@ public sealed class PhantomMoviesChannel
 
         if (string.Equals(query.FolderId, SearchSyncFolderId, StringComparison.Ordinal))
         {
-            return await GetSearchSyncItemsAsync(cancellationToken).ConfigureAwait(false);
+            return await GetSearchOnlyItemsAsync(query.UserId, cancellationToken).ConfigureAwait(false);
         }
 
         // restore-latest-row-and-drop-folders: category FOLDERS are gone.
@@ -203,6 +203,13 @@ public sealed class PhantomMoviesChannel
         // recency) order; an explicit query.SortBy request re-sorts the whole
         // thing (see ChannelSortHelper for the field-mapping rationale).
         ChannelSortHelper.ApplyExplicitSort(flatItems, query.SortBy, query.SortDescending);
+
+        // The "Not yet available" folder is always listed (last) so core never deletes it,
+        // and with it every catalogued title that has no confirmed source yet.
+        if (await SearchOnlyFolder.IsEnabledAsync(_db, cancellationToken).ConfigureAwait(false))
+        {
+            flatItems.Add(SearchOnlyFolder.FolderItem(SearchSyncFolderId));
+        }
 
         // home-shelves-web-shim: the channel root is ALWAYS the flat list now.
         // The curated categories are no longer surfaced as clickable
@@ -540,6 +547,28 @@ public sealed class PhantomMoviesChannel
         // after it. The caller applies any explicit query.SortBy re-sort and/or
         // the p10-netflix-style-rows categorisation on top of this order.
         return items;
+    }
+
+    /// <summary>
+    /// Members of the "Not yet available" folder (<see cref="SearchOnlyFolder"/>): every
+    /// catalogued movie that is not in the browse-visible root, plus visible ones the warmup
+    /// is moving back to the root (<see cref="SearchOnlyFolder.IsKept"/>), minus the user's
+    /// hidden titles. Disjoint from the root otherwise, so core never ping-pongs parents.
+    /// </summary>
+    private async Task<ChannelItemResult> GetSearchOnlyItemsAsync(Guid userId, CancellationToken ct)
+    {
+        var visible = new HashSet<string>(
+            (await BuildFlatMovieItemsAsync(userId, ct).ConfigureAwait(false)).Select(i => i.Id),
+            StringComparer.Ordinal);
+        var hidden = userId == Guid.Empty
+            ? (IReadOnlyCollection<int>)Array.Empty<int>()
+            : await _db.ListHiddenTmdbIdsAsync(userId, "movie", ct).ConfigureAwait(false);
+        var all = await GetSearchSyncItemsAsync(ct).ConfigureAwait(false);
+        var items = all.Items
+            .Where(i => !visible.Contains(i.Id) || SearchOnlyFolder.IsKept(i.Id))
+            .Where(i => !(ChannelItemId.TryParse(i.Id, out var parsed) && parsed.TmdbId is int tmdb && hidden.Contains(tmdb)))
+            .ToList();
+        return new ChannelItemResult { Items = items, TotalRecordCount = items.Count };
     }
 
     /// <summary>
