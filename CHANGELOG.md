@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Full-page shelves are virtualised. The grid has the height of the whole shelf
+  but only a rolling window of cards around the viewport exists in the page;
+  data is fetched in 60-title chunks for whatever range is on screen, and
+  cards, chunks and posters outside the window are released. Fixes the page not
+  loading more while already parked at the bottom, and bounds client memory on
+  long shelves. Window: `FullShelfWindowTitles` (240) or, on the Xbox app /
+  Xbox browser, `FullShelfLeanWindowTitles` (60); a device can dial its own with
+  `localStorage['phantom-shelf-window'] = '<titles>'` (never below one screen
+  plus a row above and below). The server caches each shelf's membership for
+  2 minutes so chunk requests after the first are immediate.
 - Search imports from TMDB. A user's search (`/Items`, `/Users/{id}/Items`,
   `/Search/Hints` with `searchTerm`) also looks the term up on TMDB and imports
   matching movies and series the catalogue does not have yet — a user-driven

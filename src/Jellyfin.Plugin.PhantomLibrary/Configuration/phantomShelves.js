@@ -44,7 +44,6 @@
     var FULL_ID = 'phantom-shelf-full';           // full-page shelf container id
     var FULL_PARAM = 'phantomShelf';
     var UNAVAILABLE_KEY = 'phantom-shelf-include-unavailable';
-    var FULL_PAGE_SIZE = 100;
 
     function log() { try { console.log.apply(console, [TAG].concat([].slice.call(arguments))); } catch (e) {} }
     function warn() { try { console.warn.apply(console, [TAG].concat([].slice.call(arguments))); } catch (e) {} }
@@ -167,8 +166,8 @@
             '#' + FULL_ID + ' .phantomShelfType { font-size: .62em; font-weight: 600; text-transform: uppercase; padding: .18em .55em; border-radius: 1em; }' +
             '#' + FULL_ID + ' .phantomShelfType--movie { background: rgba(0,164,220,.22); color: #4fc3e8; }' +
             '#' + FULL_ID + ' .phantomShelfType--tv { background: rgba(170,120,255,.22); color: #b79bff; }' +
-            '#' + FULL_ID + ' .phantomFullGrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(8.6em, 1fr)); gap: 1em .7em; }' +
-            '#' + FULL_ID + ' .phantomCard { display: block; text-decoration: none; color: inherit; position: relative; }' +
+            '#' + FULL_ID + ' .phantomFullCanvas { position: relative; width: 100%; }' +
+            '#' + FULL_ID + ' .phantomCard { display: block; text-decoration: none; color: inherit; position: absolute; }' +
             '#' + FULL_ID + ' .phantomCardPoster { width: 100%; aspect-ratio: 2 / 3; border-radius: .35em;' +
             '  background: #23262e center/cover no-repeat; box-shadow: 0 2px 6px rgba(0,0,0,.4); }' +
             '#' + FULL_ID + ' .phantomCard:focus .phantomCardPoster { outline: 3px solid #00a4dc; outline-offset: 2px; }' +
@@ -398,7 +397,20 @@
         log('rendered', built, 'shelves');
     }
 
-    /* ---------------- Full-page shelf ---------------- */
+    /* ---------------- Full-page shelf ----------------
+     *
+     * Virtualised: the grid canvas has the height of the WHOLE shelf (rows x row height),
+     * but only a rolling window of cards around the viewport exists in the DOM, absolutely
+     * positioned. Data is fetched in chunks for whatever range the viewport needs — so being
+     * parked at the bottom, jumping with the scrollbar or D-pad paging all load correctly —
+     * and chunks / cards / posters outside the window are released. The window size comes
+     * from the server (FullShelfWindowTitles, or FullShelfLeanWindowTitles on Xbox) and can
+     * be dialled per device: localStorage['phantom-shelf-window'] = '<titles>'. */
+
+    var FULL_CHUNK = 60;                          // titles per fetch
+    var WINDOW_KEY = 'phantom-shelf-window';
+    var DEFAULT_WINDOW = 240;
+    var DEFAULT_LEAN_WINDOW = 60;
 
     function fullHref(key) {
         return '#/home?' + FULL_PARAM + '=' + encodeURIComponent(key);
@@ -423,8 +435,23 @@
 
     function scrollingElement() { return document.scrollingElement || document.documentElement; }
 
-    /* Loaded pages per (key, toggle) so Back from a details page re-renders instantly. */
-    var fullCache = {};
+    /* Xbox app (WebView2 + native shell) or Xbox browser: small graphics-memory budget. */
+    function isLeanClient() {
+        return /xbox/i.test(navigator.userAgent || '')
+            || typeof window.UwpNativeVideoPlayer === 'function'
+            || typeof window.UwpXboxHdmiSetupPlugin === 'function';
+    }
+
+    function windowTitles(page) {
+        try {
+            var local = parseInt(window.localStorage.getItem(WINDOW_KEY), 10);
+            if (local >= 12) { return local; }
+        } catch (e) {}
+        var lean = isLeanClient();
+        var server = page && (lean ? page.LeanWindowTitles : page.WindowTitles);
+        return server >= 12 ? server : (lean ? DEFAULT_LEAN_WINDOW : DEFAULT_WINDOW);
+    }
+
     var fullPosterObserver = hasIO ? new IntersectionObserver(function (entries) {
         for (var i = 0; i < entries.length; i++) {
             var poster = entries[i].target.firstChild;
@@ -432,19 +459,19 @@
         }
     }, { rootMargin: '100% 0px' }) : null;
 
-    function fetchFullPage(key, includeUnavailable, startIndex) {
+    function fetchFullPage(key, includeUnavailable, startIndex, limit) {
         var api = getApiClient();
         if (!api) { return Promise.reject(new Error('no ApiClient')); }
         var url = api.getUrl('Plugins/PhantomLibrary/Shelves/Full', {
             key: key,
             includeUnavailable: includeUnavailable ? 'true' : 'false',
             startIndex: startIndex,
-            limit: FULL_PAGE_SIZE
+            limit: limit
         });
         return api.ajax({ type: 'GET', url: url, dataType: 'json' });
     }
 
-    function buildFullCard(item) {
+    function buildFullCard(item, key) {
         var a = buildCard(item);
         if (item.State) {
             var badge = document.createElement('span');
@@ -453,16 +480,15 @@
             a.appendChild(badge);
         }
         a.addEventListener('click', function () {
-            try { window.sessionStorage.setItem('phantom-shelf-scroll:' + currentFullKey(), String(scrollingElement().scrollTop)); } catch (e) {}
+            try { window.sessionStorage.setItem('phantom-shelf-scroll:' + key, String(scrollingElement().scrollTop)); } catch (e) {}
         });
-        if (fullPosterObserver) { fullPosterObserver.observe(a); } else { setPoster(a.firstChild, true); }
         return a;
     }
 
     function removeFull() {
         var full = document.getElementById(FULL_ID);
         if (full) {
-            if (full.__phantomSentinelObserver) { full.__phantomSentinelObserver.disconnect(); }
+            if (full.__phantomTeardown) { full.__phantomTeardown(); }
             full.parentNode.removeChild(full);
         }
         var containers = document.querySelectorAll(HOME_CONTAINER);
@@ -484,9 +510,6 @@
         }
         removeFull();
         ensureStyles();
-
-        var cacheKey = key + '|' + unavailable;
-        var state = fullCache[cacheKey] || (fullCache[cacheKey] = { items: [], total: null, title: null, mediaType: null, loading: null });
 
         var full = document.createElement('div');
         full.id = FULL_ID;
@@ -525,79 +548,175 @@
         header.appendChild(toggle);
         full.appendChild(header);
 
-        var grid = document.createElement('div');
-        grid.className = 'phantomFullGrid';
-        full.appendChild(grid);
+        var canvas = document.createElement('div');
+        canvas.className = 'phantomFullCanvas';
+        full.appendChild(canvas);
         var status = document.createElement('div');
         status.className = 'phantomFullStatus';
         full.appendChild(status);
 
+        var view = {
+            total: null, title: null, mediaType: null, win: windowTitles(null),
+            chunks: {}, pending: {}, cards: {}, cols: 1, cardW: 0, rowH: 1, gapX: 0,
+            start: 0, end: 0, dead: false, restore: null, raf: 0
+        };
+        full.__phantomView = view;
+
+        try {
+            var saved = window.sessionStorage.getItem('phantom-shelf-scroll:' + key);
+            if (saved !== null) {
+                window.sessionStorage.removeItem('phantom-shelf-scroll:' + key);
+                view.restore = parseInt(saved, 10) || 0;
+            }
+        } catch (e) {}
+
         function updateHeader() {
-            title.textContent = state.title || 'Shelf';
-            var token = mediaToken(state.mediaType);
-            chip.className = 'phantomShelfType phantomShelfType--' + token;
-            chip.textContent = state.mediaType ? mediaLabel(state.mediaType) : '';
-            count.textContent = state.total === null ? '' : state.total + (state.total === 1 ? ' title' : ' titles');
+            title.textContent = view.title || 'Shelf';
+            chip.className = 'phantomShelfType phantomShelfType--' + mediaToken(view.mediaType);
+            chip.textContent = view.mediaType ? mediaLabel(view.mediaType) : '';
+            count.textContent = view.total === null ? '' : view.total + (view.total === 1 ? ' title' : ' titles');
         }
 
-        function appendItems(items) {
-            for (var i = 0; i < items.length; i++) { grid.appendChild(buildFullCard(items[i])); }
+        function measure() {
+            var em = parseFloat(window.getComputedStyle(canvas).fontSize) || 16;
+            var width = canvas.clientWidth || 800;
+            var gapX = 0.7 * em;
+            var gapY = 1.0 * em;
+            var minW = 8.6 * em;
+            view.cols = Math.max(1, Math.floor((width + gapX) / (minW + gapX)));
+            view.gapX = gapX;
+            view.cardW = (width - gapX * (view.cols - 1)) / view.cols;
+            view.cardH = view.cardW * 1.5 + 1.5 * em;
+            view.rowH = view.cardH + gapY;
+            var rows = view.total ? Math.ceil(view.total / view.cols) : 0;
+            canvas.style.height = rows ? (rows * view.rowH - gapY) + 'px' : '0px';
         }
 
-        function done() { return state.total !== null && state.items.length >= state.total; }
-
-        function loadMore() {
-            if (state.loading || done() || !document.body.contains(full)) { return state.loading; }
-            status.textContent = 'Loading\u2026';
-            state.loading = fetchFullPage(key, unavailable, state.items.length).then(function (page) {
-                state.loading = null;
-                state.title = page.Title;
-                state.mediaType = page.MediaType;
-                state.total = page.TotalRecordCount;
-                var items = page.Items || [];
-                state.items = state.items.concat(items);
-                if (document.body.contains(full)) {
+        function loadChunk(index) {
+            if (view.chunks[index] || view.pending[index] || view.dead) { return; }
+            view.pending[index] = true;
+            fetchFullPage(key, unavailable, index * FULL_CHUNK, FULL_CHUNK).then(function (page) {
+                delete view.pending[index];
+                if (view.dead) { return; }
+                var first = view.total === null;
+                view.total = page.TotalRecordCount;
+                view.title = page.Title;
+                view.mediaType = page.MediaType;
+                view.win = windowTitles(page);
+                view.chunks[index] = page.Items || [];
+                if (first) {
                     updateHeader();
-                    appendItems(items);
-                    status.textContent = state.total === 0
+                    measure();
+                    status.textContent = view.total === 0
                         ? (unavailable ? 'Nothing here yet.' : 'Nothing playable here yet \u2014 try Include unavailable.')
                         : '';
+                    if (view.restore !== null) {
+                        scrollingElement().scrollTop = view.restore;
+                        view.restore = null;
+                    }
                 }
-                if (items.length === 0) { state.total = state.items.length; }
+                schedule();
             }, function (err) {
-                state.loading = null;
+                delete view.pending[index];
                 status.textContent = 'Could not load this shelf.';
                 warn('full shelf fetch failed', err);
             });
-            return state.loading;
         }
+
+        /* Recompute the window for the current scroll position, fetch what it needs, drop
+         * everything outside it, and (re)place the cards. Idempotent; cheap when unchanged. */
+        function update() {
+            view.raf = 0;
+            if (view.dead || !document.body.contains(full)) { return; }
+            if (view.total === null) { loadChunk(0); return; }
+            if (!view.total) { return; }
+
+            var scroller = scrollingElement();
+            var canvasTop = canvas.getBoundingClientRect().top + scroller.scrollTop;
+            var viewH = window.innerHeight || 800;
+            var totalRows = Math.ceil(view.total / view.cols);
+            var firstVisRow = Math.max(0, Math.floor((scroller.scrollTop - canvasTop) / view.rowH));
+            var visRows = Math.ceil(viewH / view.rowH) + 1;
+            var winRows = Math.max(visRows + 2, Math.floor(view.win / view.cols));
+            var startRow = Math.max(0, firstVisRow - Math.floor((winRows - visRows) / 2));
+            if (startRow + winRows > totalRows) { startRow = Math.max(0, totalRows - winRows); }
+            var start = startRow * view.cols;
+            var end = Math.min(view.total, (startRow + winRows) * view.cols);
+
+            var firstChunk = Math.floor(start / FULL_CHUNK);
+            var lastChunk = Math.floor(Math.max(start, end - 1) / FULL_CHUNK);
+            for (var c = firstChunk; c <= lastChunk; c++) { loadChunk(c); }
+            for (var held in view.chunks) {
+                var ci = +held;
+                if (ci < firstChunk - 1 || ci > lastChunk + 1) { delete view.chunks[held]; }
+            }
+
+            // Drop cards outside the window.
+            for (var k in view.cards) {
+                var idx = +k;
+                if (idx < start || idx >= end) {
+                    var gone = view.cards[k];
+                    if (fullPosterObserver) { fullPosterObserver.unobserve(gone); }
+                    if (gone.parentNode) { gone.parentNode.removeChild(gone); }
+                    delete view.cards[k];
+                }
+            }
+
+            // Add / place cards inside it whose data has arrived.
+            for (var i = start; i < end; i++) {
+                var chunk = view.chunks[Math.floor(i / FULL_CHUNK)];
+                var item = chunk && chunk[i % FULL_CHUNK];
+                if (!item) { continue; }
+                var card = view.cards[i];
+                if (!card) {
+                    card = buildFullCard(item, key);
+                    view.cards[i] = card;
+                    canvas.appendChild(card);
+                    if (fullPosterObserver) { fullPosterObserver.observe(card); } else { setPoster(card.firstChild, true); }
+                }
+                var row = Math.floor(i / view.cols);
+                var col = i % view.cols;
+                card.style.left = (col * (view.cardW + view.gapX)) + 'px';
+                card.style.top = (row * view.rowH) + 'px';
+                card.style.width = view.cardW + 'px';
+            }
+            view.start = start;
+            view.end = end;
+        }
+
+        /* Coalesce bursts (scroll events, chunk arrivals) into one update. A timer, not
+         * requestAnimationFrame: rAF is not delivered while a WebView/tab is throttled, which
+         * would leave the pending flag set and stall the shelf. */
+        function schedule() {
+            if (view.raf || view.dead) { return; }
+            view.raf = setTimeout(update, 40);
+        }
+
+        function onResize() {
+            if (view.total === null) { return; }
+            measure();
+            schedule();
+        }
+
+        window.addEventListener('scroll', schedule, { passive: true });
+        window.addEventListener('resize', onResize);
+        full.__phantomTeardown = function () {
+            view.dead = true;
+            window.removeEventListener('scroll', schedule);
+            window.removeEventListener('resize', onResize);
+            if (view.raf) { clearTimeout(view.raf); view.raf = 0; }
+            for (var k in view.cards) {
+                if (fullPosterObserver) { fullPosterObserver.unobserve(view.cards[k]); }
+            }
+            view.cards = {};
+            view.chunks = {};
+        };
 
         container.__phantomHiddenForFull = true;
         container.style.display = 'none';
         container.parentNode.insertBefore(full, container);
-
-        if (state.items.length) {
-            updateHeader();
-            appendItems(state.items);
-            try {
-                var saved = window.sessionStorage.getItem('phantom-shelf-scroll:' + key);
-                if (saved !== null) {
-                    window.sessionStorage.removeItem('phantom-shelf-scroll:' + key);
-                    scrollingElement().scrollTop = parseInt(saved, 10) || 0;
-                }
-            } catch (e) {}
-        } else {
-            scrollingElement().scrollTop = 0;
-        }
-
-        if (hasIO) {
-            var sentinelObserver = new IntersectionObserver(function (entries) {
-                if (entries[0] && entries[0].isIntersecting) { loadMore(); }
-            }, { rootMargin: '0px 0px 150% 0px' });
-            sentinelObserver.observe(status);
-            full.__phantomSentinelObserver = sentinelObserver;
-        }
-        if (!state.items.length || !hasIO) { loadMore(); }
+        if (view.restore === null) { scrollingElement().scrollTop = 0; }
+        loadChunk(0);
         try { back.focus({ preventScroll: true }); } catch (e) {}
     }
 

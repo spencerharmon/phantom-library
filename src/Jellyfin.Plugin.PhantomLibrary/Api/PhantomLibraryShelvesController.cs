@@ -85,6 +85,12 @@ public sealed class ShelfPage
 
     /// <summary>This page's members.</summary>
     public required IReadOnlyList<ShelfItem> Items { get; init; }
+
+    /// <summary>Rolling window (titles kept in the page) for normal clients.</summary>
+    public int WindowTitles { get; init; }
+
+    /// <summary>Rolling window for lean clients (Xbox).</summary>
+    public int LeanWindowTitles { get; init; }
 }
 
 /// <summary>The <c>/Plugins/PhantomLibrary/Shelves</c> payload.</summary>
@@ -305,6 +311,67 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
 
         _ = TryGetCurrentUserId(out var userId);
         var config = Plugin.Instance?.Configuration ?? new Configuration.PluginConfiguration();
+        var cacheKey = string.Create(CultureInfo.InvariantCulture, $"{userId:N}|{key}|{includeUnavailable}");
+        var now = DateTimeOffset.UtcNow;
+        if (!FullShelfCache.TryGetValue(cacheKey, out var cached) || cached.Expires <= now)
+        {
+            // Not tied to the request: the build is cached for the following chunk requests,
+            // so finishing it after a client navigates away is still useful.
+            var built = await BuildFullShelfAsync(userId, category, isSeries, includeUnavailable, config, CancellationToken.None).ConfigureAwait(false);
+            if (built is null)
+            {
+                return NotFound();
+            }
+
+            if (FullShelfCache.Count >= FullShelfCacheMaxEntries)
+            {
+                foreach (var stale in FullShelfCache.Where(kv => kv.Value.Expires <= now).Select(kv => kv.Key).ToList())
+                {
+                    FullShelfCache.TryRemove(stale, out _);
+                }
+
+                if (FullShelfCache.Count >= FullShelfCacheMaxEntries)
+                {
+                    FullShelfCache.Clear();
+                }
+            }
+
+            cached = (built.Value.Title, built.Value.Members, now + FullShelfCacheTtl);
+            FullShelfCache[cacheKey] = cached;
+        }
+
+        var title = cached.Title;
+        var members = cached.Members;
+        var start = Math.Clamp(startIndex, 0, members.Count);
+        var take = Math.Clamp(limit, 1, 500);
+        return Ok(new ShelfPage
+        {
+            Key = category + "::" + (isSeries ? "tv" : "movie"),
+            Category = category,
+            Title = title,
+            MediaType = isSeries ? "Series" : "Movie",
+            TotalRecordCount = members.Count,
+            StartIndex = start,
+            Items = members.Skip(start).Take(take).ToList(),
+            WindowTitles = Math.Clamp(config.FullShelfWindowTitles, 24, 2000),
+            LeanWindowTitles = Math.Clamp(config.FullShelfLeanWindowTitles, 24, 2000),
+        });
+    }
+
+    // Paging a full-page shelf re-requests the same membership chunk by chunk; building it is
+    // O(catalogue), so keep each (user, shelf, toggle) briefly.
+    private static readonly TimeSpan FullShelfCacheTtl = TimeSpan.FromMinutes(2);
+    private const int FullShelfCacheMaxEntries = 64;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Title, IReadOnlyList<ShelfItem> Members, DateTimeOffset Expires)> FullShelfCache = new(StringComparer.Ordinal);
+
+    private async Task<(string Title, IReadOnlyList<ShelfItem> Members)?> BuildFullShelfAsync(
+        Guid userId,
+        string category,
+        bool isSeries,
+        bool includeUnavailable,
+        Configuration.PluginConfiguration config,
+        CancellationToken ct)
+    {
         var collections = CollectionsFor(config);
         IReadOnlyList<CuratedRow> rows;
         if (isSeries)
@@ -323,7 +390,7 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
         var row = CuratedRows.Find(rows, category);
         if (row is null)
         {
-            return NotFound();
+            return null;
         }
 
         var members = new List<ShelfItem>(row.Items.Count);
@@ -336,18 +403,7 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
             }
         }
 
-        var start = Math.Clamp(startIndex, 0, members.Count);
-        var take = Math.Clamp(limit, 1, 500);
-        return Ok(new ShelfPage
-        {
-            Key = category + "::" + (isSeries ? "tv" : "movie"),
-            Category = category,
-            Title = row.Title,
-            MediaType = isSeries ? "Series" : "Movie",
-            TotalRecordCount = members.Count,
-            StartIndex = start,
-            Items = members.Skip(start).Take(take).ToList(),
-        });
+        return (row.Title, members);
     }
 
     internal static bool TryParseRailKey(string? key, out string category, out bool isSeries)

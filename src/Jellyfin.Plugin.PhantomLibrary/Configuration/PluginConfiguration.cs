@@ -216,7 +216,22 @@ public class PluginConfiguration : BasePluginConfiguration
         ProviderCollectionsMaxPages = 100;
         ProviderCollectionsRefreshHours = 12;
         CuratedHomeMaxCollectionRails = 4;
+        FullShelfWindowTitles = 240;
+        FullShelfLeanWindowTitles = 60;
     }
+
+    /// <summary>
+    /// Gets or sets how many titles a full-page shelf keeps in the page at once (a rolling
+    /// window around the viewport; data and posters outside it are released). Default 240.
+    /// </summary>
+    public int FullShelfWindowTitles { get; set; }
+
+    /// <summary>
+    /// Gets or sets the rolling window used on lean clients (Xbox app / Xbox browser), whose
+    /// embedded browser has a small graphics-memory budget. Default 60. A device can override
+    /// either value locally (localStorage <c>phantom-shelf-window</c>).
+    /// </summary>
+    public int FullShelfLeanWindowTitles { get; set; }
 
     /// <summary>
     /// Gets or sets a value indicating whether a user's search also queries TMDB and imports
