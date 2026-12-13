@@ -368,6 +368,7 @@ function makeApi(itemGuid, item, sourcesState, initialHidden) {
 
 /* --- environment factory (fresh per scenario) ----------------------------- */
 function makeEnv({ guid, item, sourcesState, hidden }) {
+    const confirms = [];
     const document = new FakeDocument();
     // A phantom detail page host, as jellyfin-web renders it.
     const detailHost = document.createElement('div');
@@ -396,10 +397,10 @@ function makeEnv({ guid, item, sourcesState, hidden }) {
         clearInterval: () => {},
         // e4ea500 kebab item-actions can carry RequiresConfirmation, which the
         // shim gates behind window.confirm; accept in the harness.
-        confirm: () => true,
+        confirm: (m) => { confirms.push(m); return true; },
     };
     const alert = (m) => alerts.push(m);
-    return { document, window, api, alerts, alert, detailHost };
+    return { document, window, api, alerts, alert, detailHost, confirms };
 }
 
 function loadShim(env) {
@@ -496,6 +497,31 @@ function mobileMediaBlock(css) {
 
 /* --- scenarios ------------------------------------------------------------- */
 
+/* Only usable source: the remaining candidates are rejected or the same torrent as the
+ * current source, so the details-panel reject must warn that the title becomes unplayable
+ * (and still let the operator proceed). */
+async function onlySourceRejectScenario(label, { guid, item, externalId, type, tmdb, season, episode }) {
+    console.log('\n[' + label + '] reject warns when it is the only usable source');
+    const state = materialisedState(externalId, type, tmdb, season, episode);
+    state.Candidates = [
+        { Magnet: 'magnet:?xt=urn:btih:current', InfoHash: 'current', Indexer: 'Torrentio', Title: 'Same torrent, other indexer', Seeders: 3, Size: 1, Rank: 1, IsCurrent: false, IsRejected: false },
+        { Magnet: 'magnet:?xt=urn:btih:DEAD', InfoHash: 'DEAD', Indexer: 'Prowlarr', Title: 'Rejected', Seeders: 1, Size: 1, Rank: 2, IsCurrent: false, IsRejected: true },
+    ];
+    const env = makeEnv({ guid, item, sourcesState: state });
+    loadShim(env);
+    await settle();
+    const section = env.document.getElementById('phantom-source-section');
+    const rejBtn = section && section.querySelectorAll('.phantom-source-button').find((b) => b.textContent === 'Reject current source');
+    ok(!!rejBtn, label + ': reject button rendered');
+    if (!rejBtn) return;
+    env.api.calls.length = 0;
+    env.confirms.length = 0;
+    rejBtn.click();
+    await settle();
+    ok(env.confirms.length === 1 && /only usable source/.test(env.confirms[0]), label + ': confirmation warns this is the only usable source');
+    ok(env.api.calls.some((c) => c.kind === 'ajax' && /\/Sources\/RejectCurrent$/.test(c.url)), label + ': confirming still rejects');
+}
+
 async function detailSectionScenario(label, { guid, item, externalId, type, tmdb, season, episode }) {
     console.log('\n[' + label + '] detail-page source section @ 390px viewport');
     const state = materialisedState(externalId, type, tmdb, season, episode);
@@ -553,8 +579,11 @@ async function detailSectionScenario(label, { guid, item, externalId, type, tmdb
 
     // --- API flow: tapping "Reject current source" posts to RejectCurrent ---
     env.api.calls.length = 0;
+    env.confirms.length = 0;
     rejBtn.click();
     await settle();
+    ok(env.confirms.length === 1, label + ': the details-panel reject button asks for confirmation first');
+    ok(/avoid it when selecting future candidates/.test(env.confirms[0] || ''), label + ': with an alternate source available the confirmation uses the normal wording');
     const rejCall = env.api.calls.find((c) => c.kind === 'ajax' && /\/Sources\/RejectCurrent$/.test(c.url));
     ok(!!rejCall && rejCall.type === 'POST', label + ': tapping reject POSTs to the RejectCurrent endpoint');
     if (rejCall) {
@@ -774,6 +803,7 @@ async function main() {
     // Movie + TV episode parity (AGENTS.md movie/TV parity rule).
     await detailSectionScenario('movie', MOVIE);
     await detailSectionScenario('episode', EPISODE);
+    await onlySourceRejectScenario('movie', MOVIE);
     await actionSheetScenario('movie', MOVIE, 'materialised');
     await actionSheetScenario('episode', EPISODE, 'materialised');
     await actionSheetScenario('movie', MOVIE, 'unmaterialised');

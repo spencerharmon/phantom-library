@@ -101,6 +101,10 @@ public sealed class PhantomItemActionProvider : IItemActionProvider
 
         if (sources.CanRejectCurrent)
         {
+            var currentHash = sources.CurrentSource?.InfoHash ?? sources.Candidates.FirstOrDefault(c => c.IsCurrent)?.InfoHash;
+            var hasAlternate = sources.Candidates.Any(c => !c.IsCurrent
+                && !c.IsRejected
+                && !string.Equals(c.InfoHash, currentHash, StringComparison.OrdinalIgnoreCase));
             actions.Add(new ItemActionInfo
             {
                 Id = RejectCurrentActionId,
@@ -109,7 +113,9 @@ public sealed class PhantomItemActionProvider : IItemActionProvider
                 Icon = "block",
                 IsEnabled = !materialising,
                 RequiresConfirmation = true,
-                ConfirmationText = "Reject this source? Phantom Library will avoid it when selecting future candidates.",
+                ConfirmationText = hasAlternate
+                    ? "Reject this source? Phantom Library will avoid it when selecting future candidates."
+                    : "This is the only usable source for this title. Rejecting it will make the title unplayable until a new source appears. Reject anyway?",
                 RefreshItemAfterInvoke = true,
             });
         }

@@ -638,6 +638,29 @@
         return !!(state && (state.CanRejectCurrent || state.canRejectCurrent || isMaterialisedState(state)));
     }
 
+    /* True when some non-rejected candidate is a different torrent than the current source. */
+    function hasAlternateSource(state) {
+        var current = state && (state.CurrentSource || state.currentSource);
+        var currentHash = current && (current.InfoHash || current.infoHash);
+        var candidates = candidateList(state);
+        if (!currentHash) {
+            for (var i = 0; i < candidates.length; i++) {
+                if (candidates[i].IsCurrent || candidates[i].isCurrent) { currentHash = candidates[i].InfoHash || candidates[i].infoHash; break; }
+            }
+        }
+        currentHash = String(currentHash || '').toLowerCase();
+        return selectableCandidates(candidates).some(function (c) {
+            if (c.IsCurrent || c.isCurrent) { return false; }
+            return String(c.InfoHash || c.infoHash || '').toLowerCase() !== currentHash;
+        });
+    }
+
+    function rejectConfirmText(state) {
+        return hasAlternateSource(state)
+            ? 'Reject this source? Phantom Library will avoid it when selecting future candidates.'
+            : 'This is the only usable source for this title. Rejecting it will make the title unplayable until a new source appears. Reject anyway?';
+    }
+
     function canResetState(state) {
         if (!state) { return false; }
         if (state.CanResetCurrent !== undefined) { return !!state.CanResetCurrent; }
@@ -798,6 +821,7 @@
         reject.textContent = 'Reject current source';
         reject.disabled = !canRejectState(state);
         reject.addEventListener('click', function () {
+            if (!window.confirm(rejectConfirmText(state))) { return; }
             reject.disabled = true;
             startDetailPolling(ctx, 'reject');
             fireRejectCurrent(ctx.externalId).then(function () {
