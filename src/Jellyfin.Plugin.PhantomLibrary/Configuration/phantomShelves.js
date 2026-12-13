@@ -146,6 +146,56 @@
         return href;
     }
 
+    /* Cards are ~140-180px wide: TMDB w342 is plenty and ~half the decoded size of w500. */
+    function cardImageUrl(url) {
+        return String(url).replace(/(\/\/image\.tmdb\.org\/t\/p\/)w500\//, '$1w342/');
+    }
+
+    /* Poster loader. Hundreds of full-size posters decoded at once exceed the
+     * graphics memory of constrained clients (Xbox app WebView), which then
+     * silently drops some. Only rows near the viewport, and only cards near the
+     * visible part of their scroller, get their image; far-away ones release it. */
+    var hasIO = typeof window.IntersectionObserver === 'function';
+    var rowObserver = hasIO ? new IntersectionObserver(function (entries) {
+        for (var i = 0; i < entries.length; i++) {
+            entries[i].target.__phantomNear = entries[i].isIntersecting;
+            refreshRow(entries[i].target);
+        }
+    }, { rootMargin: '75% 0px' }) : null;
+
+    function setPoster(poster, on) {
+        var src = poster.getAttribute('data-src');
+        if (!src) { return; }
+        var want = on ? 'url("' + src.replace(/"/g, '%22') + '")' : '';
+        if (poster.style.backgroundImage !== want) { poster.style.backgroundImage = want; }
+    }
+
+    function refreshRow(section) {
+        var cards = section.querySelectorAll('.phantomCard');
+        for (var i = 0; i < cards.length; i++) {
+            var poster = cards[i].firstChild;
+            if (poster) { setPoster(poster, !!section.__phantomNear && !!cards[i].__phantomInWindow); }
+        }
+    }
+
+    function watchRow(section, scroller) {
+        if (!hasIO) {
+            var all = section.querySelectorAll('.phantomCardPoster');
+            for (var i = 0; i < all.length; i++) { setPoster(all[i], true); }
+            return;
+        }
+        var cardObserver = new IntersectionObserver(function (entries) {
+            for (var j = 0; j < entries.length; j++) {
+                entries[j].target.__phantomInWindow = entries[j].isIntersecting;
+                var poster = entries[j].target.firstChild;
+                if (poster) { setPoster(poster, !!section.__phantomNear && entries[j].isIntersecting); }
+            }
+        }, { root: scroller, rootMargin: '0px 50%' });
+        var cards = scroller.querySelectorAll('.phantomCard');
+        for (var k = 0; k < cards.length; k++) { cardObserver.observe(cards[k]); }
+        rowObserver.observe(section);
+    }
+
     function buildCard(item) {
         var a = document.createElement('a');
         a.className = 'phantomCard';
@@ -156,7 +206,8 @@
         var poster = document.createElement('div');
         poster.className = 'phantomCardPoster';
         if (item.ImageUrl) {
-            poster.style.backgroundImage = 'url("' + String(item.ImageUrl).replace(/"/g, '%22') + '")';
+            // Decoded lazily by the poster loader below (see watchRow).
+            poster.setAttribute('data-src', cardImageUrl(item.ImageUrl));
         }
         a.appendChild(poster);
 
@@ -194,6 +245,7 @@
             scroller.appendChild(buildCard(row.Items[i]));
         }
         section.appendChild(scroller);
+        watchRow(section, scroller);
         return section;
     }
 

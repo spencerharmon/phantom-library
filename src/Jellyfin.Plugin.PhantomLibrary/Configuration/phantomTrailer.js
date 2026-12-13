@@ -102,11 +102,33 @@
         log('ApiClient.getItem patched');
     }
 
+    /* Jellyfin for Xbox registers a native video player (window.UwpNativeVideoPlayer)
+     * whose canPlayUrl() accepts every URL at a higher priority than jellyfin-web's
+     * YouTube player, so trailers are handed to the console media player and never
+     * start. Make it decline YouTube URLs; everything else still plays natively. */
+    function patchXboxNativePlayer() {
+        var factory = window.UwpNativeVideoPlayer;
+        if (typeof factory !== 'function' || factory.__phantomTrailer) { return; }
+        factory.__phantomTrailer = true;
+        Promise.resolve(factory()).then(function (PlayerClass) {
+            var proto = PlayerClass && PlayerClass.prototype;
+            if (!proto || typeof proto.canPlayUrl !== 'function' || proto.__phantomTrailer) { return; }
+            var original = proto.canPlayUrl;
+            proto.canPlayUrl = function (url) {
+                if (/^https?:\/\/([a-z0-9-]+\.)*youtube\.com\//i.test(String(url || ''))) { return false; }
+                return original.apply(this, arguments);
+            };
+            proto.__phantomTrailer = true;
+            log('Xbox native player: YouTube trailers routed to the web YouTube player');
+        }).catch(function (e) { log('Xbox native player patch failed', e); });
+    }
+
     function start() {
+        patchXboxNativePlayer();
         patch();
         window.addEventListener('hashchange', patch);
         // ApiClient appears after login / server selection; keep checking cheaply.
-        window.setInterval(patch, 1000);
+        window.setInterval(function () { patchXboxNativePlayer(); patch(); }, 1000);
     }
 
     if (document.readyState === 'loading') {
