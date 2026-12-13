@@ -19,12 +19,22 @@ internal static class SwarmHealthRows
 {
     public const string Title = "Healthiest swarms";
 
+    public static Task<IReadOnlyList<CuratedRow>> AppendHealthiestAsync(
+        IReadOnlyList<CuratedRow> rows,
+        IReadOnlyList<ChannelItemInfo> visibleItems,
+        PhantomDb db,
+        string swarmType,
+        PluginConfiguration config,
+        CancellationToken ct)
+        => AppendHealthiestAsync(rows, visibleItems, db, swarmType, config, config.CuratedRowSize, ct);
+
     public static async Task<IReadOnlyList<CuratedRow>> AppendHealthiestAsync(
         IReadOnlyList<CuratedRow> rows,
         IReadOnlyList<ChannelItemInfo> visibleItems,
         PhantomDb db,
         string swarmType,
         PluginConfiguration config,
+        int rowSize,
         CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(config.SwarmHealthServiceUrl))
@@ -36,7 +46,7 @@ internal static class SwarmHealthRows
             swarmType,
             DateTimeOffset.UtcNow.AddDays(-config.SwarmHealthRankWindowDays),
             ct).ConfigureAwait(false);
-        var members = SwarmHealthScore.HealthiestRow(visibleItems, peers, config.CuratedRowSize);
+        var members = SwarmHealthScore.HealthiestRow(visibleItems, peers, rowSize);
         if (members.Count == 0)
         {
             return rows;

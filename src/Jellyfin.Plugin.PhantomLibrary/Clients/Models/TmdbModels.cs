@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Text.Json.Serialization;
 
 namespace Jellyfin.Plugin.PhantomLibrary.Clients.Models;
@@ -382,3 +383,6 @@ internal sealed class TmdbVideoDto
     public int? Size { get; set; }
     public string? PublishedAt { get; set; }
 }
+
+/// <summary>One page of TMDB <c>/discover</c> results plus the total page count.</summary>
+public sealed record TmdbDiscoverPage(IReadOnlyList<TmdbSearchHit> Hits, int TotalPages);

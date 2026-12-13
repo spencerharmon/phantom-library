@@ -361,6 +361,49 @@ public sealed class TmdbClient : ITmdbClient
     public Task<IReadOnlyList<TmdbSearchHit>> GetSeriesRecommendationsAsync(int tmdbId, string? languageCode, CancellationToken cancellationToken)
         => GetSeriesHitsAsync($"/tv/{tmdbId.ToString(CultureInfo.InvariantCulture)}/recommendations", languageCode, cancellationToken);
 
+    /// <inheritdoc/>
+    public async Task<TmdbDiscoverPage> DiscoverCollectionPageAsync(bool isSeries, string kind, int collectionId, string? region, int page, string? languageCode, CancellationToken cancellationToken)
+    {
+        var extras = new List<KeyValuePair<string, string?>>
+        {
+            new("page", Math.Clamp(page, 1, 500).ToString(CultureInfo.InvariantCulture)),
+            new("sort_by", "popularity.desc"),
+        };
+        if (string.Equals(kind, "network", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!isSeries)
+            {
+                return new TmdbDiscoverPage(Array.Empty<TmdbSearchHit>(), 0);
+            }
+
+            extras.Add(new("with_networks", collectionId.ToString(CultureInfo.InvariantCulture)));
+        }
+        else
+        {
+            extras.Add(new("with_watch_providers", collectionId.ToString(CultureInfo.InvariantCulture)));
+            extras.Add(new("watch_region", string.IsNullOrWhiteSpace(region) ? "US" : region.Trim().ToUpperInvariant()));
+            extras.Add(new("with_watch_monetization_types", "flatrate|free|ads"));
+        }
+
+        var path = BuildPath(isSeries ? "/discover/tv" : "/discover/movie", languageCode, extras);
+        if (isSeries)
+        {
+            var resp = await GetJsonAsync<TmdbSearchResponse<TmdbSeriesSearchHitDto>>(path, cancellationToken).ConfigureAwait(false);
+            var hits = (resp?.Results ?? Array.Empty<TmdbSeriesSearchHitDto>()).Select(r => new TmdbSearchHit(
+                r.Id, r.Name, r.OriginalName, r.Overview, r.PosterPath, r.BackdropPath,
+                r.FirstAirDate, r.VoteAverage, r.VoteCount) { GenreIds = r.GenreIds }).ToList();
+            return new TmdbDiscoverPage(hits, resp?.TotalPages ?? 0);
+        }
+        else
+        {
+            var resp = await GetJsonAsync<TmdbSearchResponse<TmdbMovieSearchHitDto>>(path, cancellationToken).ConfigureAwait(false);
+            var hits = (resp?.Results ?? Array.Empty<TmdbMovieSearchHitDto>()).Select(r => new TmdbSearchHit(
+                r.Id, r.Title, r.OriginalTitle, r.Overview, r.PosterPath, r.BackdropPath,
+                r.ReleaseDate, r.VoteAverage, r.VoteCount) { GenreIds = r.GenreIds }).ToList();
+            return new TmdbDiscoverPage(hits, resp?.TotalPages ?? 0);
+        }
+    }
+
     private static string NormaliseTrendingWindow(string window)
     {
         if (string.IsNullOrWhiteSpace(window)) return "week";

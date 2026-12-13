@@ -201,11 +201,73 @@ public class PluginConfiguration : BasePluginConfiguration
         CuratedRowsEnabled = true;
         CuratedRowSize = 40;
         CuratedGenreRowMinItems = 3;
-        CuratedHomeMaxRails = 14;
+        CuratedHomeMaxRails = 18;
         ChannelWarmupEnabled = true;
         ChannelWarmupIntervalMinutes = 10;
         ChannelWarmupStartupDelaySeconds = 30;
+
+        // User-driven TMDB import on search + streaming-service / network shelves.
+        SearchImportEnabled = true;
+        SearchImportMaxResultsPerType = 10;
+        SearchImportWaitMilliseconds = 6000;
+        ProviderCollectionsEnabled = true;
+        ProviderCollectionsRegion = "US";
+        ProviderCollectionsSpec = string.Empty;
+        ProviderCollectionsMaxPages = 100;
+        ProviderCollectionsRefreshHours = 12;
+        CuratedHomeMaxCollectionRails = 4;
     }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether a user's search also queries TMDB and imports
+    /// matching titles the catalogue does not have yet (user-driven import, outside the
+    /// discovery process). Imported titles are created as Jellyfin items before the search
+    /// itself runs, so they appear in the same results (badged Unavailable when no source
+    /// exists). On by default.
+    /// </summary>
+    public bool SearchImportEnabled { get; set; }
+
+    /// <summary>Gets or sets the maximum TMDB hits imported per media type for one search term.</summary>
+    public int SearchImportMaxResultsPerType { get; set; }
+
+    /// <summary>
+    /// Gets or sets how long (ms) a search request waits for its TMDB import before running
+    /// anyway. The import keeps going in the background; a later search shows the rest.
+    /// </summary>
+    public int SearchImportWaitMilliseconds { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether streaming-service and TV-network shelves are
+    /// built (TMDB watch providers / networks). On by default.
+    /// </summary>
+    public bool ProviderCollectionsEnabled { get; set; }
+
+    /// <summary>Gets or sets the JustWatch/TMDB watch region for streaming-service shelves (ISO 3166-1, e.g. US).</summary>
+    public string ProviderCollectionsRegion { get; set; }
+
+    /// <summary>
+    /// Gets or sets the services/networks to track, one per line:
+    /// <c>provider &lt;tmdbProviderId&gt; &lt;Name&gt;</c> or <c>network &lt;tmdbNetworkId&gt; &lt;Name&gt;</c>.
+    /// Empty uses the built-in defaults (major US streamers, MUBI, Criterion Channel and
+    /// major TV networks).
+    /// </summary>
+    public string ProviderCollectionsSpec { get; set; }
+
+    /// <summary>
+    /// Gets or sets the maximum TMDB discover pages (20 titles each, popularity order) read
+    /// per service and media type on each refresh. Small catalogues (MUBI, networks) are read
+    /// completely; very large ones keep their most popular titles.
+    /// </summary>
+    public int ProviderCollectionsMaxPages { get; set; }
+
+    /// <summary>Gets or sets the hours between streaming-service / network membership refreshes.</summary>
+    public int ProviderCollectionsRefreshHours { get; set; }
+
+    /// <summary>
+    /// Gets or sets the maximum number of streaming-service / network rails on one user's
+    /// Home screen. They rotate in and out by the user's viewing history like genre rails.
+    /// </summary>
+    public int CuratedHomeMaxCollectionRails { get; set; }
 
     /// <summary>
     /// Gets or sets a value indicating whether the movie/TV channels present

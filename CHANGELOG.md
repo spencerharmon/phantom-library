@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Search imports from TMDB. A user's search (`/Items`, `/Users/{id}/Items`,
+  `/Search/Hints` with `searchTerm`) also looks the term up on TMDB and imports
+  matching movies and series the catalogue does not have yet — a user-driven
+  import outside discovery (catalogue source bit 16). New titles are created as
+  Jellyfin items before the search runs, so they appear in the same results
+  (badged Unknown/Unavailable until availability finds a source); they stay off
+  Home and browse lists until playable. Concurrent requests for one term share a
+  single import; a term re-imports at most every 30 min. Settings:
+  `SearchImportEnabled`, `SearchImportMaxResultsPerType` (10),
+  `SearchImportWaitMilliseconds` (6000).
+- Streaming-service and TV-network shelves. TMDB watch providers (Netflix, Prime
+  Video, Disney+, HBO Max, Hulu, Apple TV+, Paramount+, Peacock, MUBI, Criterion
+  Channel, Shudder, Kanopy, Crunchyroll, AMC+, BritBox) and networks (HBO, AMC,
+  FX, Showtime, Starz, Adult Swim, Comedy Central, Cartoon Network, NBC, ABC, CBS,
+  FOX, PBS, BBC One/Two, Channel 4) are refreshed every 12 h (popularity order,
+  up to 100 pages per service and type) and their titles written to the
+  catalogue (source bit 8). Each yields Movie/TV rails that rotate in and out of
+  the Home screen by the user's viewing history like genre rails (at most
+  `CuratedHomeMaxCollectionRails`, default 4); genre and service rails also get
+  a small per-user daily rotation. Settings: `ProviderCollectionsEnabled`,
+  `ProviderCollectionsRegion` (US), `ProviderCollectionsSpec` (override list),
+  `ProviderCollectionsMaxPages`, `ProviderCollectionsRefreshHours`.
+  `CuratedHomeMaxRails` default 14 → 18. Membership is held in memory (no schema
+  change); service shelves reappear a few minutes after a restart.
+- Full-page shelves. Every Home shelf has a "See all" link
+  (`#/home?phantomShelf=<key>`) that shows the shelf's complete, uncapped
+  membership as a paged grid (`GET /Plugins/PhantomLibrary/Shelves/Full`) with an
+  "Include unavailable" toggle — the only list surface besides search that shows
+  titles with no confirmed source. Back returns to Home; details pages return to
+  the grid at the same scroll position.
 - Trailer button on movie, series and season detail pages (phantom and
   materialised items) when TMDB lists a YouTube trailer for the title. The
   trailer plays in an overlay only when the user presses the button — never

@@ -96,4 +96,13 @@ public interface ITmdbClient
     /// </summary>
     Task<IReadOnlyList<TmdbVideo>> GetVideosAsync(bool isSeries, int tmdbId, string? languageCode, CancellationToken cancellationToken)
         => Task.FromResult<IReadOnlyList<TmdbVideo>>(System.Array.Empty<TmdbVideo>());
+
+    /// <summary>
+    /// One popularity-ordered page of <c>/discover/movie|tv</c> restricted to a streaming
+    /// provider (<paramref name="kind"/> <c>"provider"</c>: <c>with_watch_providers</c> in
+    /// <paramref name="region"/>, flatrate/free/ads) or a TV network (<c>"network"</c>:
+    /// <c>with_networks</c>, series only).
+    /// </summary>
+    Task<TmdbDiscoverPage> DiscoverCollectionPageAsync(bool isSeries, string kind, int collectionId, string? region, int page, string? languageCode, CancellationToken cancellationToken)
+        => Task.FromResult(new TmdbDiscoverPage(System.Array.Empty<TmdbSearchHit>(), 0));
 }

@@ -250,6 +250,62 @@ public static class CuratedRows
         return rows;
     }
 
+    /// <summary>
+    /// One row per streaming service / TV network with members of this media type among
+    /// <paramref name="items"/> (already the browse-visible set unless the caller asked for
+    /// unavailable titles), in the collection's own popularity order, capped at
+    /// <paramref name="rowSize"/>. Collections with no such members produce no row.
+    /// </summary>
+    public static IReadOnlyList<CuratedRow> BuildCollectionRows(
+        IReadOnlyList<ChannelItemInfo> items,
+        IReadOnlyList<Library.ProviderCollectionSnapshot> collections,
+        bool isSeries,
+        int rowSize)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        ArgumentNullException.ThrowIfNull(collections);
+        var size = Math.Max(1, rowSize);
+        var expectedKind = isSeries ? ChannelItemId.KindSeries : ChannelItemId.KindMovie;
+        var byTmdb = new List<(int Tmdb, ChannelItemInfo Item)>(items.Count);
+        foreach (var item in items)
+        {
+            if (item?.Id is not null
+                && ChannelItemId.TryParse(item.Id, out var parsed)
+                && parsed.Kind == expectedKind
+                && parsed.TmdbId is int tmdb)
+            {
+                byTmdb.Add((tmdb, item));
+            }
+        }
+
+        var rows = new List<CuratedRow>();
+        foreach (var collection in collections)
+        {
+            var members = new List<(int Rank, ChannelItemInfo Item)>();
+            foreach (var (tmdb, item) in byTmdb)
+            {
+                if (collection.RankOf(isSeries, tmdb) is int rank)
+                {
+                    members.Add((rank, item));
+                }
+            }
+
+            if (members.Count == 0)
+            {
+                continue;
+            }
+
+            rows.Add(new CuratedRow
+            {
+                Key = collection.Definition.Key,
+                Title = collection.Definition.Name,
+                Items = members.OrderBy(m => m.Rank).Take(size).Select(m => m.Item).ToList(),
+            });
+        }
+
+        return rows;
+    }
+
     /// <summary>Look up a single row's members by key (folder-open path).</summary>
     public static CuratedRow? Find(IReadOnlyList<CuratedRow> rows, string rowKey)
         => rows.FirstOrDefault(r => string.Equals(r.Key, rowKey, StringComparison.Ordinal));

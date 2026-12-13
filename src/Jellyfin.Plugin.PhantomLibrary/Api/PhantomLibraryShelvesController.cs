@@ -35,6 +35,12 @@ public sealed class ShelfItem
 
     /// <summary>"Movie" | "Series" — for a11y / analytics only.</summary>
     public required string Type { get; init; }
+
+    /// <summary>
+    /// "unavailable" / "unknown" for titles with no confirmed source (only ever returned by
+    /// the full-page view with <c>includeUnavailable=true</c>), else null.
+    /// </summary>
+    public string? State { get; init; }
 }
 
 /// <summary>A titled Home-screen shelf (curated row) with its ordered members.</summary>
@@ -53,6 +59,31 @@ public sealed class ShelfRow
     public required string MediaType { get; init; }
 
     /// <summary>Ordered, navigable members.</summary>
+    public required IReadOnlyList<ShelfItem> Items { get; init; }
+}
+
+/// <summary>One page of a shelf's full (uncapped) membership.</summary>
+public sealed class ShelfPage
+{
+    /// <summary>The rail key requested (<c>{category}::{movie|tv}</c>).</summary>
+    public required string Key { get; init; }
+
+    /// <summary>Base category key.</summary>
+    public required string Category { get; init; }
+
+    /// <summary>Shelf title.</summary>
+    public required string Title { get; init; }
+
+    /// <summary>"Movie" or "Series".</summary>
+    public required string MediaType { get; init; }
+
+    /// <summary>Total navigable members (all pages).</summary>
+    public required int TotalRecordCount { get; init; }
+
+    /// <summary>Index of the first returned item.</summary>
+    public required int StartIndex { get; init; }
+
+    /// <summary>This page's members.</summary>
     public required IReadOnlyList<ShelfItem> Items { get; init; }
 }
 
@@ -113,19 +144,23 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
     private readonly PhantomShowsChannel? _shows;
     private readonly ILibraryManager _libraryManager;
     private readonly IUserManager _userManager;
+    private readonly Library.ProviderCollectionStore _collections;
     private readonly ILogger<PhantomLibraryShelvesController> _logger;
 
     /// <summary>Initializes a new instance of the <see cref="PhantomLibraryShelvesController"/> class.</summary>
     /// <param name="channels">All registered channels; the phantom movie/show channels are selected out.</param>
     /// <param name="libraryManager">Library manager for channel-item guid derivation + validation.</param>
     /// <param name="userManager">User manager for resolving the acting user's watch history.</param>
+    /// <param name="collections">Current streaming-service / network membership.</param>
     /// <param name="logger">Logger.</param>
     public PhantomLibraryShelvesController(
         IEnumerable<IChannel> channels,
         ILibraryManager libraryManager,
         IUserManager userManager,
+        Library.ProviderCollectionStore collections,
         ILogger<PhantomLibraryShelvesController> logger)
     {
+        _collections = collections ?? throw new ArgumentNullException(nameof(collections));
         ArgumentNullException.ThrowIfNull(channels);
         _libraryManager = libraryManager ?? throw new ArgumentNullException(nameof(libraryManager));
         _userManager = userManager ?? throw new ArgumentNullException(nameof(userManager));
@@ -167,11 +202,14 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
         // the claim is absent rather than an error.
         _ = TryGetCurrentUserId(out var userId);
 
+        var config = Plugin.Instance?.Configuration ?? new Configuration.PluginConfiguration();
+        var collections = CollectionsFor(config);
+        var rowSize = Math.Max(1, config.CuratedRowSize);
         var movieRows = _movies is not null
-            ? await _movies.BuildShelfRowsAsync(userId, ct).ConfigureAwait(false)
+            ? await _movies.BuildShelfRowsAsync(userId, rowSize, includeUnavailable: false, collections, ct).ConfigureAwait(false)
             : (IReadOnlyList<CuratedRow>)Array.Empty<CuratedRow>();
         var showRows = _shows is not null
-            ? await _shows.BuildShelfRowsAsync(userId, ct).ConfigureAwait(false)
+            ? await _shows.BuildShelfRowsAsync(userId, rowSize, includeUnavailable: false, collections, ct).ConfigureAwait(false)
             : (IReadOnlyList<CuratedRow>)Array.Empty<CuratedRow>();
 
         // home-shelves-split-tv-movie: do NOT merge the two channels' rows. Each
@@ -214,9 +252,15 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
         // subset that best matches what this user actually watches (genre
         // affinity × movie/TV share), bounded by config. Cold-start users get a
         // sensible default subset from the same selector.
-        var maxRails = Math.Max(1, Plugin.Instance?.Configuration.CuratedHomeMaxRails ?? 14);
-        var profile = BuildTasteProfile(userId, ct);
-        var selected = HomeRailSelector.Select(rails, profile, maxRails, RowOrder);
+        var maxRails = Math.Max(1, config.CuratedHomeMaxRails);
+        var profile = BuildTasteProfile(userId, collections, ct);
+        var selected = HomeRailSelector.Select(
+            rails,
+            profile,
+            maxRails,
+            RowOrder,
+            Math.Max(0, config.CuratedHomeMaxCollectionRails),
+            RotationSeed(userId, DateTime.UtcNow));
 
         var ordered = selected
             .Select(r => new ShelfRow
@@ -233,6 +277,124 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
     }
 
     /// <summary>
+    /// The full, uncapped membership of one shelf (the "See all" page), paged. Unavailable /
+    /// unprobed titles are excluded unless <paramref name="includeUnavailable"/> is set — the
+    /// only list surface that shows them besides search.
+    /// </summary>
+    /// <param name="key">Rail key, <c>{category}::{movie|tv}</c>.</param>
+    /// <param name="includeUnavailable">Include titles with no confirmed source.</param>
+    /// <param name="startIndex">First item to return.</param>
+    /// <param name="limit">Page size (1..500).</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The requested page.</returns>
+    [HttpGet("Shelves/Full")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<ShelfPage>> GetShelfPage(
+        [FromQuery] string key,
+        [FromQuery] bool includeUnavailable = false,
+        [FromQuery] int startIndex = 0,
+        [FromQuery] int limit = 100,
+        CancellationToken ct = default)
+    {
+        if (!TryParseRailKey(key, out var category, out var isSeries))
+        {
+            return NotFound();
+        }
+
+        _ = TryGetCurrentUserId(out var userId);
+        var config = Plugin.Instance?.Configuration ?? new Configuration.PluginConfiguration();
+        var collections = CollectionsFor(config);
+        IReadOnlyList<CuratedRow> rows;
+        if (isSeries)
+        {
+            rows = _shows is null
+                ? Array.Empty<CuratedRow>()
+                : await _shows.BuildShelfRowsAsync(userId, int.MaxValue, includeUnavailable, collections, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            rows = _movies is null
+                ? Array.Empty<CuratedRow>()
+                : await _movies.BuildShelfRowsAsync(userId, int.MaxValue, includeUnavailable, collections, ct).ConfigureAwait(false);
+        }
+
+        var row = CuratedRows.Find(rows, category);
+        if (row is null)
+        {
+            return NotFound();
+        }
+
+        var members = new List<ShelfItem>(row.Items.Count);
+        foreach (var item in row.Items)
+        {
+            var shelfItem = ToShelfItem(item);
+            if (shelfItem is not null)
+            {
+                members.Add(shelfItem);
+            }
+        }
+
+        var start = Math.Clamp(startIndex, 0, members.Count);
+        var take = Math.Clamp(limit, 1, 500);
+        return Ok(new ShelfPage
+        {
+            Key = category + "::" + (isSeries ? "tv" : "movie"),
+            Category = category,
+            Title = row.Title,
+            MediaType = isSeries ? "Series" : "Movie",
+            TotalRecordCount = members.Count,
+            StartIndex = start,
+            Items = members.Skip(start).Take(take).ToList(),
+        });
+    }
+
+    internal static bool TryParseRailKey(string? key, out string category, out bool isSeries)
+    {
+        category = string.Empty;
+        isSeries = false;
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return false;
+        }
+
+        var sep = key.LastIndexOf("::", StringComparison.Ordinal);
+        if (sep <= 0)
+        {
+            return false;
+        }
+
+        var slug = key[(sep + 2)..];
+        if (slug != "movie" && slug != "tv")
+        {
+            return false;
+        }
+
+        category = key[..sep];
+        isSeries = slug == "tv";
+        return true;
+    }
+
+    /// <summary>Per user, per UTC day rotation seed (stable within a day).</summary>
+    internal static int RotationSeed(Guid userId, DateTime utcNow)
+    {
+        unchecked
+        {
+            var h = 17;
+            foreach (var b in userId.ToByteArray())
+            {
+                h = (h * 31) + b;
+            }
+
+            return (h * 31) + DateOnly.FromDateTime(utcNow).DayNumber;
+        }
+    }
+
+    private IReadOnlyList<Library.ProviderCollectionSnapshot> CollectionsFor(Configuration.PluginConfiguration config)
+        => config.ProviderCollectionsEnabled ? _collections.All : Array.Empty<Library.ProviderCollectionSnapshot>();
+
+    /// <summary>
     /// Build the acting user's <see cref="TasteProfile"/> from a BOUNDED recent
     /// play-history query (movies + episodes, capped by <see cref="PlayHistorySampleCap"/>,
     /// most-recently-played first) — never an O(catalogue) scan. Movie genres come
@@ -241,7 +403,7 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
     /// normalized so the top genre = 1.0. Guid.Empty / an unknown user / no
     /// history all yield <see cref="TasteProfile.Empty"/> (cold start).
     /// </summary>
-    private TasteProfile BuildTasteProfile(Guid userId, CancellationToken ct)
+    private TasteProfile BuildTasteProfile(Guid userId, IReadOnlyList<Library.ProviderCollectionSnapshot> collections, CancellationToken ct)
     {
         if (userId == Guid.Empty)
         {
@@ -276,7 +438,9 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
         }
 
         var genreRaw = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var collectionRaw = new Dictionary<string, double>(StringComparer.Ordinal);
         var seriesGenreCache = new Dictionary<Guid, string[]>();
+        var seriesTmdbCache = new Dictionary<Guid, int?>();
         int movieCount = 0;
         int tvCount = 0;
         var n = played.Count;
@@ -290,15 +454,33 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
             var recency = 1.0 - (0.6 * i / Math.Max(1, n - 1));
 
             string[] genres;
+            int? tmdb;
+            bool isSeries;
             if (item is Episode episode)
             {
                 tvCount++;
                 genres = ResolveSeriesGenres(episode, seriesGenreCache);
+                tmdb = ResolveSeriesTmdb(episode, seriesTmdbCache);
+                isSeries = true;
             }
             else
             {
                 movieCount++;
                 genres = item.Genres ?? Array.Empty<string>();
+                tmdb = TmdbIdOf(item, ChannelItemId.KindMovie);
+                isSeries = false;
+            }
+
+            if (tmdb is int id)
+            {
+                foreach (var collection in collections)
+                {
+                    if (collection.RankOf(isSeries, id) is not null)
+                    {
+                        var key = collection.Definition.Key;
+                        collectionRaw[key] = collectionRaw.TryGetValue(key, out var cw) ? cw + recency : recency;
+                    }
+                }
             }
 
             foreach (var genre in genres)
@@ -328,8 +510,53 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
             }
         }
 
+        var collectionWeights = new Dictionary<string, double>(StringComparer.Ordinal);
+        var maxCollection = collectionRaw.Count > 0 ? collectionRaw.Values.Max() : 0d;
+        if (maxCollection > 0)
+        {
+            foreach (var kvp in collectionRaw)
+            {
+                collectionWeights[kvp.Key] = kvp.Value / maxCollection;
+            }
+        }
+
         var movieShare = (double)movieCount / total;
-        return new TasteProfile(normalized, movieShare, 1d - movieShare, total);
+        return new TasteProfile(normalized, movieShare, 1d - movieShare, total) { CollectionWeights = collectionWeights };
+    }
+
+    /// <summary>TMDB id of a played library or phantom item (provider id, else channel external id).</summary>
+    private static int? TmdbIdOf(BaseItem item, string channelKind)
+    {
+        if (int.TryParse(item.GetProviderId(MediaBrowser.Model.Entities.MetadataProvider.Tmdb), NumberStyles.Integer, CultureInfo.InvariantCulture, out var id) && id > 0)
+        {
+            return id;
+        }
+
+        return ChannelItemId.TryParse(item.ExternalId, out var parsed) && parsed.Kind == channelKind ? parsed.TmdbId : null;
+    }
+
+    /// <summary>Series TMDB id for an episode (phantom external id, else the parent series), cached per series.</summary>
+    private int? ResolveSeriesTmdb(Episode episode, Dictionary<Guid, int?> cache)
+    {
+        if (ChannelItemId.TryParse(episode.ExternalId, out var parsed) && parsed.Kind == ChannelItemId.KindEpisode)
+        {
+            return parsed.TmdbId;
+        }
+
+        var seriesId = episode.SeriesId;
+        if (seriesId == Guid.Empty)
+        {
+            return null;
+        }
+
+        if (!cache.TryGetValue(seriesId, out var tmdb))
+        {
+            var series = _libraryManager.GetItemById(seriesId);
+            tmdb = series is null ? null : TmdbIdOf(series, ChannelItemId.KindSeries);
+            cache[seriesId] = tmdb;
+        }
+
+        return tmdb;
     }
 
     /// <summary>
@@ -401,12 +628,17 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
             return null;
         }
 
+        var tags = item.Tags;
         return new ShelfItem
         {
             Id = guid.ToString("N", CultureInfo.InvariantCulture),
             Name = item.Name ?? string.Empty,
             ImageUrl = item.ImageUrl,
             Type = type,
+            State = tags is null ? null
+                : tags.Contains("unavailable") ? "unavailable"
+                : tags.Contains("unknown") ? "unknown"
+                : null,
         };
     }
 

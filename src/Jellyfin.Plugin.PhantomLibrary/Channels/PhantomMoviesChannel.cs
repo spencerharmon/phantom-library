@@ -227,12 +227,47 @@ public sealed class PhantomMoviesChannel
     /// Home-load scan). The controller maps each member to its navigable Jellyfin
     /// item guid.
     /// </summary>
-    internal async Task<IReadOnlyList<CuratedRow>> BuildShelfRowsAsync(Guid userId, CancellationToken cancellationToken)
+    internal Task<IReadOnlyList<CuratedRow>> BuildShelfRowsAsync(Guid userId, CancellationToken cancellationToken)
+        => BuildShelfRowsAsync(userId, _configProvider().CuratedRowSize, includeUnavailable: false, Array.Empty<Library.ProviderCollectionSnapshot>(), cancellationToken);
+
+    /// <summary>
+    /// Shelf rows with an explicit per-row size (the full-page shelf view passes
+    /// <see cref="int.MaxValue"/>), optionally over the whole catalogue including unavailable
+    /// / unprobed titles (the full-page "Include unavailable" toggle; Home never does), plus
+    /// one row per streaming service / network in <paramref name="collections"/>.
+    /// </summary>
+    internal async Task<IReadOnlyList<CuratedRow>> BuildShelfRowsAsync(
+        Guid userId,
+        int rowSize,
+        bool includeUnavailable,
+        IReadOnlyList<Library.ProviderCollectionSnapshot> collections,
+        CancellationToken cancellationToken)
     {
         var config = _configProvider();
-        var flatItems = await BuildFlatMovieItemsAsync(userId, cancellationToken).ConfigureAwait(false);
-        var rows = BuildCuratedRows(flatItems, config);
-        return await SwarmHealthRows.AppendHealthiestAsync(rows, flatItems, _db, "movie", config, cancellationToken).ConfigureAwait(false);
+        var items = await BuildFlatMovieItemsAsync(userId, cancellationToken).ConfigureAwait(false);
+        if (includeUnavailable)
+        {
+            var hidden = await _db.ListHiddenTmdbIdsAsync(userId, "movie", cancellationToken).ConfigureAwait(false);
+            var emitted = new HashSet<string>(items.Select(i => i.Id), StringComparer.Ordinal);
+            var all = await GetSearchSyncItemsAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var item in all.Items)
+            {
+                if (ChannelItemId.TryParse(item.Id, out var parsed) && parsed.TmdbId is int tmdb && hidden.Contains(tmdb))
+                {
+                    continue;
+                }
+
+                if (emitted.Add(item.Id))
+                {
+                    items.Add(item);
+                }
+            }
+        }
+
+        var rows = BuildCuratedRows(items, config, rowSize);
+        rows = await SwarmHealthRows.AppendHealthiestAsync(rows, items, _db, "movie", config, rowSize, cancellationToken).ConfigureAwait(false);
+        var leaves = items.Where(i => i.Type == ChannelItemType.Media).ToList();
+        return rows.Concat(CuratedRows.BuildCollectionRows(leaves, collections, isSeries: false, rowSize)).ToList();
     }
 
     /// <summary>
@@ -295,6 +330,12 @@ public sealed class PhantomMoviesChannel
     private static IReadOnlyList<CuratedRow> BuildCuratedRows(
         List<ChannelItemInfo> flatItems,
         Configuration.PluginConfiguration config)
+        => BuildCuratedRows(flatItems, config, config.CuratedRowSize);
+
+    private static IReadOnlyList<CuratedRow> BuildCuratedRows(
+        List<ChannelItemInfo> flatItems,
+        Configuration.PluginConfiguration config,
+        int rowSize)
     {
         var candidates = new List<RowCandidate>(flatItems.Count);
         foreach (var item in flatItems)
@@ -311,7 +352,7 @@ public sealed class PhantomMoviesChannel
 
         return CuratedRows.Build(
             candidates,
-            new CuratedRowConfig(config.CuratedRowSize, config.CuratedGenreRowMinItems, DateTime.UtcNow));
+            new CuratedRowConfig(rowSize, config.CuratedGenreRowMinItems, DateTime.UtcNow));
     }
 
     /// <summary>

@@ -559,6 +559,12 @@ public sealed partial class PhantomShowsChannel
     private static IReadOnlyList<CuratedRow> BuildCuratedRows(
         List<ChannelItemInfo> seriesItems,
         Configuration.PluginConfiguration config)
+        => BuildCuratedRows(seriesItems, config, config.CuratedRowSize);
+
+    private static IReadOnlyList<CuratedRow> BuildCuratedRows(
+        List<ChannelItemInfo> seriesItems,
+        Configuration.PluginConfiguration config,
+        int rowSize)
     {
         var candidates = new List<RowCandidate>(seriesItems.Count);
         foreach (var item in seriesItems)
@@ -568,7 +574,7 @@ public sealed partial class PhantomShowsChannel
 
         return CuratedRows.Build(
             candidates,
-            new CuratedRowConfig(config.CuratedRowSize, config.CuratedGenreRowMinItems, DateTime.UtcNow));
+            new CuratedRowConfig(rowSize, config.CuratedGenreRowMinItems, DateTime.UtcNow));
     }
 
     /// <summary>
@@ -580,12 +586,47 @@ public sealed partial class PhantomShowsChannel
     /// O(row-size). Each member is a <c>series_&lt;tmdb&gt;</c> item; the
     /// controller maps it to its navigable Jellyfin Series guid.
     /// </summary>
-    internal async Task<IReadOnlyList<CuratedRow>> BuildShelfRowsAsync(Guid userId, CancellationToken cancellationToken)
+    internal Task<IReadOnlyList<CuratedRow>> BuildShelfRowsAsync(Guid userId, CancellationToken cancellationToken)
+        => BuildShelfRowsAsync(userId, CurrentConfiguration().CuratedRowSize, includeUnavailable: false, Array.Empty<Library.ProviderCollectionSnapshot>(), cancellationToken);
+
+    /// <summary>
+    /// TV counterpart of <see cref="PhantomMoviesChannel"/>'s overload: explicit row size,
+    /// optional unavailable/unprobed series (full-page toggle only), plus one row per
+    /// streaming service / network. Members are <c>series_&lt;tmdb&gt;</c> items.
+    /// </summary>
+    internal async Task<IReadOnlyList<CuratedRow>> BuildShelfRowsAsync(
+        Guid userId,
+        int rowSize,
+        bool includeUnavailable,
+        IReadOnlyList<Library.ProviderCollectionSnapshot> collections,
+        CancellationToken cancellationToken)
     {
         var config = CurrentConfiguration();
         var flat = await BuildTopLevelSeriesItemsAsync(userId, cancellationToken).ConfigureAwait(false);
-        var rows = BuildCuratedRows(flat, config);
-        return await SwarmHealthRows.AppendHealthiestAsync(rows, flat, _db, "episode", config, cancellationToken).ConfigureAwait(false);
+        if (includeUnavailable)
+        {
+            var hidden = await _db.ListHiddenTmdbIdsAsync(userId, "series", cancellationToken).ConfigureAwait(false);
+            var emitted = new HashSet<string>(flat.Select(i => i.Id), StringComparer.Ordinal);
+            var all = await GetSearchSyncItemsAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var item in all.Items)
+            {
+                if (ChannelItemId.TryParse(item.Id, out var parsed) && parsed.TmdbId is int tmdb && hidden.Contains(tmdb))
+                {
+                    continue;
+                }
+
+                if (emitted.Add(item.Id))
+                {
+                    // Not in the browse-visible set: no confirmed playable episodes yet.
+                    item.Tags = new List<string> { "phantom", "unavailable" };
+                    flat.Add(item);
+                }
+            }
+        }
+
+        var rows = BuildCuratedRows(flat, config, rowSize);
+        rows = await SwarmHealthRows.AppendHealthiestAsync(rows, flat, _db, "episode", config, rowSize, cancellationToken).ConfigureAwait(false);
+        return rows.Concat(CuratedRows.BuildCollectionRows(flat, collections, isSeries: true, rowSize)).ToList();
     }
 
     /// <summary>

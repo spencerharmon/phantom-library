@@ -25,6 +25,13 @@ public sealed record TasteProfile(
     double TvShare,
     int SampleCount)
 {
+    /// <summary>
+    /// Gets the per streaming-service / network affinity in [0,1], keyed by collection
+    /// category key (e.g. <c>coll_provider_11</c>): how much of the user's recent viewing is
+    /// in that collection (1 = the collection they watch most). Empty when unknown.
+    /// </summary>
+    public IReadOnlyDictionary<string, double> CollectionWeights { get; init; } = new Dictionary<string, double>(StringComparer.Ordinal);
+
     /// <summary>A cold-start profile (no history): no genre bias, neutral 50/50 type split.</summary>
     public static TasteProfile Empty { get; } = new TasteProfile(
         new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
@@ -86,6 +93,30 @@ public static class HomeRailSelector
         TasteProfile profile,
         int maxRails,
         IReadOnlyDictionary<string, int> displayOrder)
+        => Select(all, profile, maxRails, displayOrder, int.MaxValue, rotationSeed: null);
+
+    /// <summary>
+    /// Select and order the Home rails for a user, rotating genre and streaming-service /
+    /// network rails by viewing history.
+    /// </summary>
+    /// <param name="all">Every candidate rail (both media types).</param>
+    /// <param name="profile">The user's taste profile.</param>
+    /// <param name="maxRails">Hard cap on rails returned (clamped to ≥1).</param>
+    /// <param name="displayOrder">Category → display rank (lower first).</param>
+    /// <param name="maxCollectionRails">Cap on streaming-service / network rails among the result.</param>
+    /// <param name="rotationSeed">
+    /// Per user+day seed. When set, genre and collection rails get a small deterministic jitter
+    /// (≤ <see cref="RotationJitter"/>) so near-equal rails rotate in and out day to day; strong
+    /// affinities still dominate. Null = no jitter.
+    /// </param>
+    /// <returns>The chosen rails in display order.</returns>
+    public static IReadOnlyList<RailCandidate> Select(
+        IReadOnlyList<RailCandidate> all,
+        TasteProfile profile,
+        int maxRails,
+        IReadOnlyDictionary<string, int> displayOrder,
+        int maxCollectionRails,
+        int? rotationSeed)
     {
         ArgumentNullException.ThrowIfNull(all);
         ArgumentNullException.ThrowIfNull(profile);
@@ -99,10 +130,31 @@ public static class HomeRailSelector
 
         // Score every rail, keeping its incoming index for a stable tie-break.
         var scored = all
-            .Select((rail, index) => (rail, index, score: Score(rail, profile)))
+            .Select((rail, index) => (rail, index, score: Score(rail, profile) + Jitter(rail, rotationSeed)))
             .OrderByDescending(t => t.score)
             .ThenBy(t => t.index)
             .ToList();
+
+        // Collection rails beyond their own cap never compete for slots.
+        var collectionCap = Math.Max(0, maxCollectionRails);
+        var collectionsTaken = 0;
+        var eligible = new List<(RailCandidate rail, int index, double score)>(scored.Count);
+        foreach (var t in scored)
+        {
+            if (IsCollection(t.rail))
+            {
+                if (collectionsTaken >= collectionCap)
+                {
+                    continue;
+                }
+
+                collectionsTaken++;
+            }
+
+            eligible.Add(t);
+        }
+
+        scored = eligible;
 
         List<(RailCandidate Rail, int Index)> kept = scored
             .Take(cap)
@@ -127,7 +179,7 @@ public static class HomeRailSelector
         // Final display order: by category rank, then movies before TV, then
         // title — so the two type variants of a category sit together.
         return kept
-            .OrderBy(k => displayOrder.TryGetValue(k.Rail.Category, out var o) ? o : 50)
+            .OrderBy(k => displayOrder.TryGetValue(k.Rail.Category, out var o) ? o : IsCollection(k.Rail) ? 60 : 50)
             .ThenBy(k => k.Rail.MediaType == "Movie" ? 0 : 1)
             .ThenBy(k => k.Rail.Title, StringComparer.OrdinalIgnoreCase)
             .Select(k => k.Rail)
@@ -140,6 +192,14 @@ public static class HomeRailSelector
         if (SpotlightBase.TryGetValue(rail.Category, out var spotlight))
         {
             categoryBase = spotlight;
+        }
+        else if (IsCollection(rail))
+        {
+            // Streaming service / network: like genres, driven by how much of the user's
+            // viewing is in that collection. Range 0.25..1.25 (slightly below an unwatched
+            // genre at cold start, so services rotate in as history accumulates).
+            var weight = profile.CollectionWeights.TryGetValue(rail.Category, out var cw) ? cw : 0d;
+            categoryBase = 0.25 + weight;
         }
         else
         {
@@ -156,6 +216,35 @@ public static class HomeRailSelector
         var typeMultiplier = 0.35 + (0.65 * share);
 
         return categoryBase * typeMultiplier;
+    }
+
+    /// <summary>Upper bound of the per-day rotation jitter added to genre / collection rails.</summary>
+    public const double RotationJitter = 0.12;
+
+    private static bool IsCollection(RailCandidate rail)
+        => rail.Category.StartsWith(Library.ProviderCollections.KeyPrefix, StringComparison.Ordinal);
+
+    private static double Jitter(RailCandidate rail, int? seed)
+    {
+        if (seed is null || SpotlightBase.ContainsKey(rail.Category))
+        {
+            return 0d;
+        }
+
+        // FNV-1a over seed + key: stable within a day, independent across rails.
+        unchecked
+        {
+            var h = 2166136261u ^ (uint)seed.Value;
+            foreach (var ch in rail.Key)
+            {
+                h = (h ^ ch) * 16777619u;
+            }
+
+            h ^= h >> 15;
+            h *= 2246822519u;
+            h ^= h >> 13;
+            return (h % 10_000) / 10_000d * RotationJitter;
+        }
     }
 
     private static void EnsureTypePresence(

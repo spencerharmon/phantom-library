@@ -167,6 +167,12 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddHostedService<Diagnostics.CatalogueRemovalMonitor>();
         serviceCollection.AddTransient<Microsoft.AspNetCore.Hosting.IStartupFilter, Diagnostics.MissingItemRequestLoggerStartupFilter>();
 
+        // User-driven TMDB import on search; streaming-service / network shelves.
+        serviceCollection.AddSingleton<SearchImportService>();
+        serviceCollection.AddTransient<Microsoft.AspNetCore.Hosting.IStartupFilter, Search.SearchImportStartupFilter>();
+        serviceCollection.AddSingleton<ProviderCollectionStore>();
+        serviceCollection.AddHostedService<ProviderCollectionRefresher>();
+
         // SeriesAutopilot (stage-2.1 stub; rewritten in Stage 5.2).
         serviceCollection.AddSingleton<SeriesAutopilot>();
         serviceCollection.AddSingleton<ISeriesAutopilot>(sp => sp.GetRequiredService<SeriesAutopilot>());

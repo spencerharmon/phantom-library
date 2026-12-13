@@ -20,6 +20,14 @@
  *   response: { "Rows": [ { "Key", "Category", "Title", "MediaType"("Movie"|"Series"),
  *                           "Items": [ { "Id", "Name", "ImageUrl", "Type" } ] } ] }
  * Bounded (row-size capped, O(recent)) — never an O(catalogue) Home scan.
+ *
+ * Full-page shelves: every shelf title carries a "See all" link to
+ * #/home?phantomShelf=<rail key>. With that parameter the Home sections are
+ * hidden and the shelf's full, uncapped membership is shown as a paged grid
+ * (GET /Plugins/PhantomLibrary/Shelves/Full?key=&includeUnavailable=&startIndex=&limit=),
+ * with an "Include unavailable" toggle — the only list surface besides search
+ * that shows titles with no confirmed source. It is a real history entry, so
+ * Back (and the Xbox B button) returns to Home and details pages return to it.
  * Authentication: any logged-in Jellyfin user (the host's DefaultPolicy).
  *
  * No external dependencies. No build step. Pure browser JS.
@@ -33,6 +41,10 @@
     var REINJECT_DEBOUNCE_MS = 200;
     var CACHE_TTL_MS = 60 * 1000;                 // reuse the payload across quick re-nav
     var FILTER_KEY = 'phantom-shelves-filter';    // 'all' | 'movie' | 'tv'
+    var FULL_ID = 'phantom-shelf-full';           // full-page shelf container id
+    var FULL_PARAM = 'phantomShelf';
+    var UNAVAILABLE_KEY = 'phantom-shelf-include-unavailable';
+    var FULL_PAGE_SIZE = 100;
 
     function log() { try { console.log.apply(console, [TAG].concat([].slice.call(arguments))); } catch (e) {} }
     function warn() { try { console.warn.apply(console, [TAG].concat([].slice.call(arguments))); } catch (e) {} }
@@ -127,7 +139,33 @@
             '  margin: .4em 3.3% 0; opacity: .6; font-size: .9em; }' +
             '#' + SENTINEL_ID + ' .phantomCardName {' +
             '  margin: .3em 0 0; font-size: .82em; line-height: 1.2; opacity: .85;' +
-            '  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }';
+            '  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }' +
+            '#' + SENTINEL_ID + ' .phantomShelfMore {' +
+            '  margin-left: auto; margin-right: 3.3%; font-size: .62em; font-weight: 600; color: inherit;' +
+            '  opacity: .75; text-decoration: none; padding: .2em .6em; border-radius: 1em; }' +
+            '#' + SENTINEL_ID + ' .phantomShelfMore:hover, #' + SENTINEL_ID + ' .phantomShelfMore:focus { opacity: 1; background: rgba(255,255,255,.12); }' +
+            '#' + FULL_ID + ' { padding: .5em 3.3% 3em; }' +
+            '#' + FULL_ID + ' .phantomFullHeader { display: flex; flex-wrap: wrap; align-items: center; gap: .7em; margin: 0 0 1em; }' +
+            '#' + FULL_ID + ' .phantomFullTitle { font-size: 1.6em; font-weight: 600; margin: 0; }' +
+            '#' + FULL_ID + ' .phantomFullCount { opacity: .65; font-size: .9em; }' +
+            '#' + FULL_ID + ' .phantomFullBtn {' +
+            '  appearance: none; border: 1px solid rgba(255,255,255,.25); background: transparent; color: inherit;' +
+            '  font: inherit; font-size: .85em; padding: .35em 1em; border-radius: 2em; cursor: pointer; }' +
+            '#' + FULL_ID + ' .phantomFullBtn:focus, #' + FULL_ID + ' .phantomFullBtn:hover { background: rgba(255,255,255,.12); }' +
+            '#' + FULL_ID + ' .phantomFullBtn[aria-pressed="true"] { background: #00a4dc; border-color: #00a4dc; color: #fff; }' +
+            '#' + FULL_ID + ' .phantomShelfType { font-size: .62em; font-weight: 600; text-transform: uppercase; padding: .18em .55em; border-radius: 1em; }' +
+            '#' + FULL_ID + ' .phantomShelfType--movie { background: rgba(0,164,220,.22); color: #4fc3e8; }' +
+            '#' + FULL_ID + ' .phantomShelfType--tv { background: rgba(170,120,255,.22); color: #b79bff; }' +
+            '#' + FULL_ID + ' .phantomFullGrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(8.6em, 1fr)); gap: 1em .7em; }' +
+            '#' + FULL_ID + ' .phantomCard { display: block; text-decoration: none; color: inherit; position: relative; }' +
+            '#' + FULL_ID + ' .phantomCardPoster { width: 100%; aspect-ratio: 2 / 3; border-radius: .35em;' +
+            '  background: #23262e center/cover no-repeat; box-shadow: 0 2px 6px rgba(0,0,0,.4); }' +
+            '#' + FULL_ID + ' .phantomCard:focus .phantomCardPoster { outline: 3px solid #00a4dc; outline-offset: 2px; }' +
+            '#' + FULL_ID + ' .phantomCardName { margin: .3em 0 0; font-size: .82em; line-height: 1.2; opacity: .85;' +
+            '  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }' +
+            '#' + FULL_ID + ' .phantomCardState { position: absolute; top: .4em; left: .4em; font-size: .62em; font-weight: 700;' +
+            '  text-transform: uppercase; padding: .15em .5em; border-radius: .3em; background: rgba(180,40,40,.9); color: #fff; }' +
+            '#' + FULL_ID + ' .phantomFullStatus { margin: 1.5em 0; opacity: .65; text-align: center; }';
         var style = document.createElement('style');
         style.id = 'phantom-shelves-css';
         style.textContent = css;
@@ -237,6 +275,14 @@
         typeChip.className = 'phantomShelfType phantomShelfType--' + token;
         typeChip.textContent = mediaLabel(row.MediaType);
         title.appendChild(typeChip);
+        if (row.Key) {
+            var more = document.createElement('a');
+            more.className = 'phantomShelfMore';
+            more.href = fullHref(row.Key);
+            more.textContent = 'See all \u203a';
+            more.setAttribute('aria-label', 'See all ' + (row.Title || '') + ' ' + mediaLabel(row.MediaType));
+            title.appendChild(more);
+        }
         section.appendChild(title);
 
         var scroller = document.createElement('div');
@@ -341,10 +387,216 @@
         log('rendered', built, 'shelves');
     }
 
+    /* ---------------- Full-page shelf ---------------- */
+
+    function fullHref(key) {
+        return '#/home?' + FULL_PARAM + '=' + encodeURIComponent(key);
+    }
+
+    /* The requested full-page rail key, or null when Home is shown normally. */
+    function currentFullKey() {
+        var hash = window.location.hash || '';
+        if (!/^#!?\/home(\.html)?([?&]|$)/.test(hash)) { return null; }
+        var m = hash.match(new RegExp('[?&]' + FULL_PARAM + '=([^&]+)'));
+        if (!m) { return null; }
+        try { return decodeURIComponent(m[1]); } catch (e) { return null; }
+    }
+
+    function getIncludeUnavailable() {
+        try { return window.localStorage.getItem(UNAVAILABLE_KEY) === 'true'; } catch (e) { return false; }
+    }
+
+    function setIncludeUnavailable(v) {
+        try { window.localStorage.setItem(UNAVAILABLE_KEY, v ? 'true' : 'false'); } catch (e) {}
+    }
+
+    function scrollingElement() { return document.scrollingElement || document.documentElement; }
+
+    /* Loaded pages per (key, toggle) so Back from a details page re-renders instantly. */
+    var fullCache = {};
+    var fullPosterObserver = hasIO ? new IntersectionObserver(function (entries) {
+        for (var i = 0; i < entries.length; i++) {
+            var poster = entries[i].target.firstChild;
+            if (poster) { setPoster(poster, entries[i].isIntersecting); }
+        }
+    }, { rootMargin: '100% 0px' }) : null;
+
+    function fetchFullPage(key, includeUnavailable, startIndex) {
+        var api = getApiClient();
+        if (!api) { return Promise.reject(new Error('no ApiClient')); }
+        var url = api.getUrl('Plugins/PhantomLibrary/Shelves/Full', {
+            key: key,
+            includeUnavailable: includeUnavailable ? 'true' : 'false',
+            startIndex: startIndex,
+            limit: FULL_PAGE_SIZE
+        });
+        return api.ajax({ type: 'GET', url: url, dataType: 'json' });
+    }
+
+    function buildFullCard(item) {
+        var a = buildCard(item);
+        if (item.State) {
+            var badge = document.createElement('span');
+            badge.className = 'phantomCardState';
+            badge.textContent = item.State === 'unknown' ? 'Unknown' : 'Unavailable';
+            a.appendChild(badge);
+        }
+        a.addEventListener('click', function () {
+            try { window.sessionStorage.setItem('phantom-shelf-scroll:' + currentFullKey(), String(scrollingElement().scrollTop)); } catch (e) {}
+        });
+        if (fullPosterObserver) { fullPosterObserver.observe(a); } else { setPoster(a.firstChild, true); }
+        return a;
+    }
+
+    function removeFull() {
+        var full = document.getElementById(FULL_ID);
+        if (full) {
+            if (full.__phantomSentinelObserver) { full.__phantomSentinelObserver.disconnect(); }
+            full.parentNode.removeChild(full);
+        }
+        var containers = document.querySelectorAll(HOME_CONTAINER);
+        for (var i = 0; i < containers.length; i++) {
+            if (containers[i].__phantomHiddenForFull) {
+                containers[i].style.display = '';
+                containers[i].__phantomHiddenForFull = false;
+            }
+        }
+    }
+
+    function renderFull(container, key) {
+        var existing = document.getElementById(FULL_ID);
+        var unavailable = getIncludeUnavailable();
+        if (existing && existing.getAttribute('data-key') === key
+            && existing.getAttribute('data-unavailable') === String(unavailable)
+            && existing.parentNode === container.parentNode) {
+            return;
+        }
+        removeFull();
+        ensureStyles();
+
+        var cacheKey = key + '|' + unavailable;
+        var state = fullCache[cacheKey] || (fullCache[cacheKey] = { items: [], total: null, title: null, mediaType: null, loading: null });
+
+        var full = document.createElement('div');
+        full.id = FULL_ID;
+        full.setAttribute('data-key', key);
+        full.setAttribute('data-unavailable', String(unavailable));
+
+        var header = document.createElement('div');
+        header.className = 'phantomFullHeader';
+        var back = document.createElement('button');
+        back.type = 'button';
+        back.className = 'phantomFullBtn';
+        back.textContent = '\u2039 Back';
+        back.addEventListener('click', function () {
+            if (window.history.length > 1) { window.history.back(); } else { window.location.hash = '#/home'; }
+        });
+        header.appendChild(back);
+        var title = document.createElement('h1');
+        title.className = 'phantomFullTitle';
+        header.appendChild(title);
+        var chip = document.createElement('span');
+        chip.className = 'phantomShelfType';
+        header.appendChild(chip);
+        var count = document.createElement('span');
+        count.className = 'phantomFullCount';
+        header.appendChild(count);
+        var toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'phantomFullBtn';
+        toggle.textContent = 'Include unavailable';
+        toggle.setAttribute('aria-pressed', unavailable ? 'true' : 'false');
+        toggle.addEventListener('click', function () {
+            setIncludeUnavailable(!getIncludeUnavailable());
+            var live = document.querySelector(HOME_CONTAINER);
+            if (live) { renderFull(live, key); }
+        });
+        header.appendChild(toggle);
+        full.appendChild(header);
+
+        var grid = document.createElement('div');
+        grid.className = 'phantomFullGrid';
+        full.appendChild(grid);
+        var status = document.createElement('div');
+        status.className = 'phantomFullStatus';
+        full.appendChild(status);
+
+        function updateHeader() {
+            title.textContent = state.title || 'Shelf';
+            var token = mediaToken(state.mediaType);
+            chip.className = 'phantomShelfType phantomShelfType--' + token;
+            chip.textContent = state.mediaType ? mediaLabel(state.mediaType) : '';
+            count.textContent = state.total === null ? '' : state.total + (state.total === 1 ? ' title' : ' titles');
+        }
+
+        function appendItems(items) {
+            for (var i = 0; i < items.length; i++) { grid.appendChild(buildFullCard(items[i])); }
+        }
+
+        function done() { return state.total !== null && state.items.length >= state.total; }
+
+        function loadMore() {
+            if (state.loading || done() || !document.body.contains(full)) { return state.loading; }
+            status.textContent = 'Loading\u2026';
+            state.loading = fetchFullPage(key, unavailable, state.items.length).then(function (page) {
+                state.loading = null;
+                state.title = page.Title;
+                state.mediaType = page.MediaType;
+                state.total = page.TotalRecordCount;
+                var items = page.Items || [];
+                state.items = state.items.concat(items);
+                if (document.body.contains(full)) {
+                    updateHeader();
+                    appendItems(items);
+                    status.textContent = state.total === 0
+                        ? (unavailable ? 'Nothing here yet.' : 'Nothing playable here yet \u2014 try Include unavailable.')
+                        : '';
+                }
+                if (items.length === 0) { state.total = state.items.length; }
+            }, function (err) {
+                state.loading = null;
+                status.textContent = 'Could not load this shelf.';
+                warn('full shelf fetch failed', err);
+            });
+            return state.loading;
+        }
+
+        container.__phantomHiddenForFull = true;
+        container.style.display = 'none';
+        container.parentNode.insertBefore(full, container);
+
+        if (state.items.length) {
+            updateHeader();
+            appendItems(state.items);
+            try {
+                var saved = window.sessionStorage.getItem('phantom-shelf-scroll:' + key);
+                if (saved !== null) {
+                    window.sessionStorage.removeItem('phantom-shelf-scroll:' + key);
+                    scrollingElement().scrollTop = parseInt(saved, 10) || 0;
+                }
+            } catch (e) {}
+        } else {
+            scrollingElement().scrollTop = 0;
+        }
+
+        if (hasIO) {
+            var sentinelObserver = new IntersectionObserver(function (entries) {
+                if (entries[0] && entries[0].isIntersecting) { loadMore(); }
+            }, { rootMargin: '0px 0px 150% 0px' });
+            sentinelObserver.observe(status);
+            full.__phantomSentinelObserver = sentinelObserver;
+        }
+        if (!state.items.length || !hasIO) { loadMore(); }
+        try { back.focus({ preventScroll: true }); } catch (e) {}
+    }
+
     var reinjectTimer = null;
     function maybeInject() {
         var container = document.querySelector(HOME_CONTAINER);
+        var fullKey = currentFullKey();
+        if (!container || !fullKey) { removeFull(); }
         if (!container) { return; }                       // not on Home
+        if (fullKey) { renderFull(container, fullKey); return; }
         if (container.querySelector('#' + SENTINEL_ID)) { return; } // already done
         fetchShelves().then(function (payload) {
             // Re-resolve the container: the SPA may have re-rendered Home while
