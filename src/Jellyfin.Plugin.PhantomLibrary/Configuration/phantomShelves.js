@@ -553,7 +553,11 @@
     function setPin(key, pinned) {
         return apiJson('POST', 'Plugins/PhantomLibrary/Shelves/Pins', { key: key, pinned: pinned ? 'true' : 'false' }).then(function (r) {
             pinsCache = (r && r.Keys) || [];
-            payloadCache = null;            // Home re-fetches with the new pins
+            // Home re-fetches with the new pins: drop the cached payload and any shelves
+            // already rendered into (possibly hidden, reused) Home page instances.
+            payloadCache = null;
+            var stale = document.querySelectorAll('#' + SENTINEL_ID);
+            for (var i = 0; i < stale.length; i++) { stale[i].parentNode.removeChild(stale[i]); }
             return pinsCache;
         });
     }

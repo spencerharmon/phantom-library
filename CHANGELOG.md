@@ -26,10 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - TV genre shelves were nearly empty: catalogue writes from TMDB list hits
   (discovery hits, favourite recommendations, search import, channel refresh)
-  dropped TMDB's genre ids, so only 26 of ~39k series had genres. List hits now
-  carry genres (movie or TV genre table), the catalogue upsert fills them on the
-  next sighting, and `GenreBackfillWorker` fetches details for the rest (series
-  first, most relevant first, ~4 lookups/s, only fills empty genres).
+  dropped TMDB's genre ids, so only 26 of ~39k series had genres. New titles now
+  get genres from the hit (movie or TV genre table); existing titles are filled by
+  `GenreBackfillWorker` (details lookup, series first, most relevant first, ~4/s —
+  roughly 3 h for all series, then movies; only ever fills empty genres). The
+  catalogue upsert itself is unchanged.
 - Search import now recreates a missing Jellyfin item for every TMDB hit on every
   search, not only for newly catalogued titles — an imported title whose item was
   later removed by a channel refresh no longer disappears from search.
