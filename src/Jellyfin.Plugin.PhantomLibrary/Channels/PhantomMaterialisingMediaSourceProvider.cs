@@ -341,6 +341,17 @@ public sealed class PhantomMaterialisingMediaSourceProvider : IMediaSourceProvid
         await WaitForFileAsync(path, parsed, type, season, episode, cancellationToken).ConfigureAwait(false);
 
         _logger.LogInformation("Phantom native-open resolved {Type}/{Tmdb} to {Path}", type, parsed.TmdbId, path);
+        var primed = await PrimeHeadAndTailAsync(path, PrimeTimeout, cancellationToken).ConfigureAwait(false);
+        if (!primed)
+        {
+            _logger.LogWarning(
+                "Phantom native-open {Type}/{Tmdb}: head/tail of {Path} not readable within {Timeout}s; continuing anyway",
+                type,
+                parsed.TmdbId,
+                path,
+                PrimeTimeout.TotalSeconds);
+        }
+
         var source = await FuseMediaSourceAsync(path, parsed.Encode(), cancellationToken).ConfigureAwait(false);
         await ApplyStreamSelectionAsync(source, existing, cancellationToken).ConfigureAwait(false);
         return new PhantomOpenedLiveStream(source);
@@ -591,6 +602,69 @@ public sealed class PhantomMaterialisingMediaSourceProvider : IMediaSourceProvid
     /// If the eager re-register call itself fails, fail fast — no stacked retries,
     /// no unbounded/exponential backoff.
     /// </summary>
+    internal static readonly TimeSpan PrimeTimeout = TimeSpan.FromSeconds(45);
+    internal const int PrimeBytes = 1024 * 1024;
+
+    /// <summary>
+    /// Reads the first and last <see cref="PrimeBytes"/> of a freshly materialised FUSE file
+    /// before its media source is handed out. Those reads block until gostream has the
+    /// pieces, which are exactly what players probe first (container header + the MKV
+    /// index at the end). Without this, strict clients (the Xbox app's native player)
+    /// open a cold file, find nothing readable within ~1s and abort, while the same
+    /// item plays fine a minute later. Bounded and best-effort: returns false on
+    /// timeout/IO error and the caller proceeds; already-cached files return at once.
+    /// </summary>
+    internal static async Task<bool> PrimeHeadAndTailAsync(string path, TimeSpan timeout, CancellationToken ct)
+    {
+        var read = Task.Run(
+            () =>
+            {
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1, FileOptions.None);
+                var buffer = new byte[64 * 1024];
+                ReadRange(fs, 0, Math.Min(PrimeBytes, fs.Length), buffer);
+                if (fs.Length > PrimeBytes)
+                {
+                    var tailStart = Math.Max(PrimeBytes, fs.Length - PrimeBytes);
+                    ReadRange(fs, tailStart, fs.Length - tailStart, buffer);
+                }
+            },
+            CancellationToken.None);
+
+        try
+        {
+            var winner = await Task.WhenAny(read, Task.Delay(timeout, ct)).ConfigureAwait(false);
+            if (winner != read)
+            {
+                ct.ThrowIfCancellationRequested();
+                _ = read.ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
+                return false;
+            }
+
+            await read.ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static void ReadRange(FileStream fs, long offset, long count, byte[] buffer)
+    {
+        fs.Seek(offset, SeekOrigin.Begin);
+        var remaining = count;
+        while (remaining > 0)
+        {
+            var n = fs.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
+            if (n <= 0)
+            {
+                return;
+            }
+
+            remaining -= n;
+        }
+    }
+
     private async Task WaitForFileAsync(
         string path,
         ChannelItemId parsed,

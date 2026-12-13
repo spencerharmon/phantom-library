@@ -130,7 +130,7 @@ public class TrailerServiceTests
         var lib = new Mock<ILibraryManager>(MockBehavior.Loose);
         lib.Setup(l => l.GetItemById(episodeId)).Returns(new Episode { ExternalId = "episode_5_s01e01", ChannelId = ChannelIds.Shows });
         var tmdb = new Mock<ITmdbClient>(MockBehavior.Strict);
-        var svc = new TrailerService(lib.Object, tmdb.Object, NullLogger<TrailerService>.Instance);
+        var svc = new TrailerService(lib.Object, tmdb.Object, NullLogger<TrailerService>.Instance, () => null, () => DateTimeOffset.UtcNow);
 
         Assert.Null(await svc.GetForItemAsync(episodeId, CancellationToken.None));
         Assert.Null(await svc.GetForItemAsync(Guid.NewGuid(), CancellationToken.None));
@@ -167,7 +167,7 @@ public class TrailerServiceTests
         var tmdb = new Mock<ITmdbClient>();
         tmdb.Setup(t => t.GetVideosAsync(false, 7, It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new[] { V("key7") });
-        var controller = new PhantomLibraryTrailerController(new TrailerService(lib.Object, tmdb.Object, NullLogger<TrailerService>.Instance))
+        var controller = new PhantomLibraryTrailerController(new TrailerService(lib.Object, tmdb.Object, NullLogger<TrailerService>.Instance, () => null, () => DateTimeOffset.UtcNow))
         {
             ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
         };
@@ -191,11 +191,89 @@ public class TrailerServiceTests
         using var badges = asm.GetManifestResourceStream("Jellyfin.Plugin.PhantomLibrary.Configuration.phantomBadges.js");
         Assert.Contains("trailer.js", new System.IO.StreamReader(badges!).ReadToEnd(), StringComparison.Ordinal);
 
-        var controller = new PhantomLibraryTrailerController(new TrailerService(new Mock<ILibraryManager>().Object, new Mock<ITmdbClient>().Object, NullLogger<TrailerService>.Instance))
+        var controller = new PhantomLibraryTrailerController(new TrailerService(new Mock<ILibraryManager>().Object, new Mock<ITmdbClient>().Object, NullLogger<TrailerService>.Instance, () => null, () => DateTimeOffset.UtcNow))
         {
             ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
         };
         Assert.IsType<FileStreamResult>(controller.TrailerScript());
+    }
+
+    [Fact]
+    public async Task GetForItem_SkipsTrailersYouTubeWontEmbed_AndHidesButtonWhenNoneEmbed()
+    {
+        var oneOk = Guid.NewGuid();
+        var noneOk = Guid.NewGuid();
+        var lib = new Mock<ILibraryManager>(MockBehavior.Loose);
+        lib.Setup(l => l.GetItemById(oneOk)).Returns(new Movie { ExternalId = "movie_1", ChannelId = ChannelIds.Movies });
+        lib.Setup(l => l.GetItemById(noneOk)).Returns(new Movie { ExternalId = "movie_2", ChannelId = ChannelIds.Movies });
+        var tmdb = new Mock<ITmdbClient>();
+        tmdb.Setup(t => t.GetVideosAsync(false, 1, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { V("blocked"), V("teaserOk", "Teaser") });
+        tmdb.Setup(t => t.GetVideosAsync(false, 2, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { V("blocked"), V("removed", "Teaser") });
+        var checkedKeys = new List<string>();
+        Task<bool> Embeddable(string key, CancellationToken _)
+        {
+            checkedKeys.Add(key);
+            return Task.FromResult(key == "teaserOk");
+        }
+
+        var svc = new TrailerService(lib.Object, tmdb.Object, NullLogger<TrailerService>.Instance, () => null, () => DateTimeOffset.UtcNow, Embeddable);
+
+        Assert.Equal("teaserOk", (await svc.GetForItemAsync(oneOk, CancellationToken.None))!.YouTubeKey);
+        Assert.Null(await svc.GetForItemAsync(noneOk, CancellationToken.None));
+        Assert.Equal(new[] { "blocked", "teaserOk", "blocked", "removed" }, checkedKeys);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.OK, true)]
+    [InlineData(HttpStatusCode.Unauthorized, false)]
+    [InlineData(HttpStatusCode.Forbidden, false)]
+    [InlineData(HttpStatusCode.NotFound, false)]
+    [InlineData(HttpStatusCode.TooManyRequests, true)]
+    [InlineData(HttpStatusCode.InternalServerError, true)]
+    public async Task EmbedChecker_MapsOEmbedStatus(HttpStatusCode status, bool expected)
+    {
+        var handler = new StatusHandler(status);
+        var checker = new YouTubeEmbedChecker(new HttpClient(handler), NullLogger<YouTubeEmbedChecker>.Instance);
+
+        Assert.Equal(expected, await checker.IsEmbeddableAsync("dQw4w9WgXcQ", CancellationToken.None));
+        Assert.Equal(expected, await checker.IsEmbeddableAsync("dQw4w9WgXcQ", CancellationToken.None));
+        Assert.Equal(1, handler.Calls);
+        Assert.Equal(
+            "https://www.youtube.com/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ",
+            handler.LastUri!.AbsoluteUri);
+    }
+
+    [Fact]
+    public async Task EmbedChecker_NetworkFailure_AssumesEmbeddable()
+    {
+        var checker = new YouTubeEmbedChecker(new HttpClient(new ThrowingHandler()), NullLogger<YouTubeEmbedChecker>.Instance);
+        Assert.True(await checker.IsEmbeddableAsync("abc", CancellationToken.None));
+    }
+
+    private sealed class StatusHandler : HttpMessageHandler
+    {
+        private readonly HttpStatusCode _status;
+
+        public StatusHandler(HttpStatusCode status) => _status = status;
+
+        public int Calls { get; private set; }
+
+        public Uri? LastUri { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls++;
+            LastUri = request.RequestUri;
+            return Task.FromResult(new HttpResponseMessage(_status));
+        }
+    }
+
+    private sealed class ThrowingHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => throw new HttpRequestException("offline");
     }
 
     private sealed class RecordingHandler : HttpMessageHandler

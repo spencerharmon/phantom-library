@@ -72,6 +72,7 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
         // server-side (PhantomLibraryPlayerStatsController). Stateless; per-call
         // cost is a few indexed reads + one bounded gostream GET.
         serviceCollection.AddSingleton<Playback.PlayerStatsService>();
+        serviceCollection.AddHttpClient<YouTubeEmbedChecker>(c => c.Timeout = TimeSpan.FromSeconds(5));
         serviceCollection.AddSingleton<TrailerService>();
 
         // Indexers — registered as IIndexerClient in the order Prowlarr → Torrentio.

@@ -32,17 +32,25 @@ public sealed class TrailerService
     internal static readonly TimeSpan MissTtl = TimeSpan.FromHours(6);
     internal static readonly TimeSpan ErrorTtl = TimeSpan.FromMinutes(5);
     private const int MaxCacheEntries = 20_000;
+    private const int MaxEmbedChecks = 5;
 
     private readonly ILibraryManager _libraryManager;
     private readonly ITmdbClient _tmdb;
     private readonly ILogger<TrailerService> _logger;
     private readonly Func<string?> _language;
     private readonly Func<DateTimeOffset> _now;
+    private readonly Func<string, CancellationToken, Task<bool>> _embeddable;
     private readonly ConcurrentDictionary<string, (TrailerInfo? Trailer, DateTimeOffset Expires)> _cache = new(StringComparer.Ordinal);
 
     /// <summary>Initializes a new instance of the <see cref="TrailerService"/> class.</summary>
-    public TrailerService(ILibraryManager libraryManager, ITmdbClient tmdb, ILogger<TrailerService> logger)
-        : this(libraryManager, tmdb, logger, () => Plugin.Instance?.Configuration?.DiscoveryLanguage, () => DateTimeOffset.UtcNow)
+    public TrailerService(ILibraryManager libraryManager, ITmdbClient tmdb, YouTubeEmbedChecker embedChecker, ILogger<TrailerService> logger)
+        : this(
+            libraryManager,
+            tmdb,
+            logger,
+            () => Plugin.Instance?.Configuration?.DiscoveryLanguage,
+            () => DateTimeOffset.UtcNow,
+            (embedChecker ?? throw new ArgumentNullException(nameof(embedChecker))).IsEmbeddableAsync)
     {
     }
 
@@ -51,13 +59,15 @@ public sealed class TrailerService
         ITmdbClient tmdb,
         ILogger<TrailerService> logger,
         Func<string?> language,
-        Func<DateTimeOffset> now)
+        Func<DateTimeOffset> now,
+        Func<string, CancellationToken, Task<bool>>? embeddable = null)
     {
         _libraryManager = libraryManager ?? throw new ArgumentNullException(nameof(libraryManager));
         _tmdb = tmdb ?? throw new ArgumentNullException(nameof(tmdb));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _language = language;
         _now = now;
+        _embeddable = embeddable ?? ((_, _) => Task.FromResult(true));
     }
 
     /// <summary>Returns the item's trailer, or null when it has none / is not a movie, series or season.</summary>
@@ -86,7 +96,16 @@ public sealed class TrailerService
         {
             var videos = await _tmdb.GetVideosAsync(isSeries, tmdbId, string.IsNullOrWhiteSpace(language) ? null : language, ct)
                 .ConfigureAwait(false);
-            trailer = Pick(videos, language);
+            trailer = null;
+            foreach (var candidate in Rank(videos, language).Take(MaxEmbedChecks))
+            {
+                if (await _embeddable(candidate.YouTubeKey, ct).ConfigureAwait(false))
+                {
+                    trailer = candidate;
+                    break;
+                }
+            }
+
             ttl = trailer is null ? MissTtl : HitTtl;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -146,13 +165,20 @@ public sealed class TrailerService
     /// </summary>
     internal static TrailerInfo? Pick(IReadOnlyList<TmdbVideo> videos, string? language)
     {
+        var ranked = Rank(videos, language);
+        return ranked.Count > 0 ? ranked[0] : null;
+    }
+
+    /// <summary>All playable candidates, best first (see <see cref="Pick"/>).</summary>
+    internal static IReadOnlyList<TrailerInfo> Rank(IReadOnlyList<TmdbVideo> videos, string? language)
+    {
         var lang = string.IsNullOrWhiteSpace(language) ? "en" : language.Split('-')[0];
         int LangRank(TmdbVideo v)
             => string.Equals(v.Language, lang, StringComparison.OrdinalIgnoreCase) ? 0
                 : string.Equals(v.Language, "en", StringComparison.OrdinalIgnoreCase) ? 1
                 : 2;
 
-        var best = videos
+        var ranked = videos
             .Where(v => string.Equals(v.Site, "YouTube", StringComparison.OrdinalIgnoreCase))
             .Where(v => IsValidYouTubeKey(v.Key))
             .Select(v => (Video: v, TypeRank: string.Equals(v.Type, "Trailer", StringComparison.OrdinalIgnoreCase) ? 0
@@ -164,9 +190,9 @@ public sealed class TrailerService
             .ThenBy(x => x.Video.Official ? 0 : 1)
             .ThenByDescending(x => x.Video.Size ?? 0)
             .ThenByDescending(x => x.Video.PublishedAt, StringComparer.Ordinal)
-            .Select(x => x.Video)
-            .FirstOrDefault();
-        return best is null ? null : new TrailerInfo(best.Key, best.Name, best.Language);
+            .Select(x => new TrailerInfo(x.Video.Key, x.Video.Name, x.Video.Language))
+            .ToList();
+        return ranked;
     }
 
     private static bool IsValidYouTubeKey(string key)
