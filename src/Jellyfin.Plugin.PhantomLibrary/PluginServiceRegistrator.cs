@@ -171,7 +171,9 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<SearchImportService>();
         serviceCollection.AddTransient<Microsoft.AspNetCore.Hosting.IStartupFilter, Search.SearchImportStartupFilter>();
         serviceCollection.AddSingleton<ProviderCollectionStore>();
+        serviceCollection.AddSingleton<ShelfPinStore>();
         serviceCollection.AddHostedService<ProviderCollectionRefresher>();
+        serviceCollection.AddHostedService<GenreBackfillWorker>();
 
         // SeriesAutopilot (stage-2.1 stub; rewritten in Stage 5.2).
         serviceCollection.AddSingleton<SeriesAutopilot>();

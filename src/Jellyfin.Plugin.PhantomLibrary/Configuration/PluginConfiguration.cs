@@ -216,9 +216,32 @@ public class PluginConfiguration : BasePluginConfiguration
         ProviderCollectionsMaxPages = 100;
         ProviderCollectionsRefreshHours = 12;
         CuratedHomeMaxCollectionRails = 4;
+        CuratedHomeRotationHours = 12;
+        CuratedHomeTemperature = 0.35;
+        CuratedHomeInterestRails = 6;
         FullShelfWindowTitles = 240;
         FullShelfLeanWindowTitles = 60;
     }
+
+    /// <summary>
+    /// Gets or sets how often (hours) each user's Home genre / channel shelves are re-drawn.
+    /// Within a period the Home screen is stable; the next period draws again. Default 12.
+    /// </summary>
+    public int CuratedHomeRotationHours { get; set; }
+
+    /// <summary>
+    /// Gets or sets the Home rotation temperature. Genre / channel shelves are drawn with
+    /// probability ∝ exp(affinity / temperature): low values almost always show the user's
+    /// most-watched genres and channels, higher values surface unfamiliar ones more often.
+    /// Default 0.35.
+    /// </summary>
+    public double CuratedHomeTemperature { get; set; }
+
+    /// <summary>
+    /// Gets or sets how many Home slots are reserved for genre / channel shelves (so the
+    /// fixed spotlight shelves cannot crowd out rotation). Default 6.
+    /// </summary>
+    public int CuratedHomeInterestRails { get; set; }
 
     /// <summary>
     /// Gets or sets how many titles a full-page shelf keeps in the page at once (a rolling

@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Home shelf rotation with temperature. Each user's genre and channel shelves are
+  re-drawn every `CuratedHomeRotationHours` (12): sampled without replacement
+  with probability ∝ exp(affinity / `CuratedHomeTemperature`) (0.35), so the
+  user's most-watched and favourited genres / networks are most likely and
+  unfamiliar ones still appear sometimes. Favourites (movies, series, episodes)
+  now count toward the taste profile (2× a play). Spotlight shelves keep at
+  least `CuratedHomeInterestRails` (6) slots free for rotation.
+- Pin to Home. Any genre or channel shelf can be pinned per user ("Pin to Home"
+  on the full-page shelf and the browse pages); pinned shelves always appear,
+  first. Stored in `plugin_meta` (`shelf_pins:<userId>`) — no schema change.
+  `GET/POST /Plugins/PhantomLibrary/Shelves/Pins`; admins can pin for a user with
+  `POST /Plugins/PhantomLibrary/Admin/ShelfPins?userId=&key=&pinned=`.
+- Genres and Channels pages (buttons beside the Home Movies/TV filter): every
+  genre and streaming-service / network shelf with its title count, opening the
+  full-page shelf, each with Pin to Home (`GET /Plugins/PhantomLibrary/Shelves/Catalog`).
+
+### Fixed
+- TV genre shelves were nearly empty: catalogue writes from TMDB list hits
+  (discovery hits, favourite recommendations, search import, channel refresh)
+  dropped TMDB's genre ids, so only 26 of ~39k series had genres. List hits now
+  carry genres (movie or TV genre table), the catalogue upsert fills them on the
+  next sighting, and `GenreBackfillWorker` fetches details for the rest (series
+  first, most relevant first, ~4 lookups/s, only fills empty genres).
+- Search import now recreates a missing Jellyfin item for every TMDB hit on every
+  search, not only for newly catalogued titles — an imported title whose item was
+  later removed by a channel refresh no longer disappears from search.
 - Full-page shelves are virtualised. The grid has the height of the whole shelf
   but only a rolling window of cards around the viewport exists in the page;
   data is fetched in 60-title chunks for whatever range is on screen, and

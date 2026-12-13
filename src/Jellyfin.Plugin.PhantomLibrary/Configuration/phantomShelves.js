@@ -43,6 +43,7 @@
     var FILTER_KEY = 'phantom-shelves-filter';    // 'all' | 'movie' | 'tv'
     var FULL_ID = 'phantom-shelf-full';           // full-page shelf container id
     var FULL_PARAM = 'phantomShelf';
+    var BROWSE_PARAM = 'phantomBrowse';         // 'genres' | 'channels'
     var UNAVAILABLE_KEY = 'phantom-shelf-include-unavailable';
 
     function log() { try { console.log.apply(console, [TAG].concat([].slice.call(arguments))); } catch (e) {} }
@@ -175,7 +176,21 @@
             '  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }' +
             '#' + FULL_ID + ' .phantomCardState { position: absolute; top: .4em; left: .4em; font-size: .62em; font-weight: 700;' +
             '  text-transform: uppercase; padding: .15em .5em; border-radius: .3em; background: rgba(180,40,40,.9); color: #fff; }' +
-            '#' + FULL_ID + ' .phantomFullStatus { margin: 1.5em 0; opacity: .65; text-align: center; }';
+            '#' + FULL_ID + ' .phantomFullStatus { margin: 1.5em 0; opacity: .65; text-align: center; }' +
+            '#' + SENTINEL_ID + ' .phantomShelfNav { margin-left: auto; display: flex; gap: .4em; }' +
+            '#' + SENTINEL_ID + ' .phantomShelfNav a { text-decoration: none; }' +
+            '#' + FULL_ID + ' .phantomBrowseGrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(11em, 1fr)); gap: 1.1em .8em; }' +
+            '#' + FULL_ID + ' .phantomBrowseTile { position: relative; }' +
+            '#' + FULL_ID + ' .phantomBrowseTile a { display: block; color: inherit; text-decoration: none; }' +
+            '#' + FULL_ID + ' .phantomBrowseTile .phantomCardPoster { aspect-ratio: 16 / 9; background-position: center 30%; }' +
+            '#' + FULL_ID + ' .phantomBrowseTile a:focus .phantomCardPoster { outline: 3px solid #00a4dc; outline-offset: 2px; }' +
+            '#' + FULL_ID + ' .phantomBrowseName { margin: .35em 0 0; font-weight: 600; }' +
+            '#' + FULL_ID + ' .phantomBrowseMeta { font-size: .8em; opacity: .7; display: flex; gap: .4em; align-items: center; }' +
+            '#' + FULL_ID + ' .phantomPinBtn { position: absolute; top: .35em; right: .35em; appearance: none; border: 0;' +
+            '  border-radius: 1em; padding: .25em .6em; font: inherit; font-size: .75em; cursor: pointer;' +
+            '  background: rgba(0,0,0,.65); color: #fff; }' +
+            '#' + FULL_ID + ' .phantomPinBtn[aria-pressed="true"] { background: #00a4dc; }' +
+            '#' + FULL_ID + ' .phantomPinBtn:focus { outline: 2px solid #fff; }';
         var style = document.createElement('style');
         style.id = 'phantom-shelves-css';
         style.textContent = css;
@@ -348,6 +363,18 @@
                 bar.appendChild(btn);
             })(opts[i][0], opts[i][1]);
         }
+
+        // Genres / Channels pages: every shelf, each opening its full page, with "pin to Home".
+        var nav = document.createElement('div');
+        nav.className = 'phantomShelfNav';
+        [['genres', 'Genres'], ['channels', 'Channels']].forEach(function (pair) {
+            var a = document.createElement('a');
+            a.className = 'phantomShelfFilterBtn';
+            a.href = '#/home?' + BROWSE_PARAM + '=' + pair[0];
+            a.textContent = pair[1];
+            nav.appendChild(a);
+        });
+        bar.appendChild(nav);
         return bar;
     }
 
@@ -386,8 +413,8 @@
 
         // Hide the toggle entirely if only one media type is present (nothing to filter).
         if (!(hasMovie && hasTv)) {
-            var bar = wrap.querySelector('.phantomShelfFilter');
-            if (bar) { bar.style.display = 'none'; }
+            var filterBtns = wrap.querySelectorAll('.phantomShelfFilter > .phantomShelfFilterBtn');
+            for (var fb = 0; fb < filterBtns.length; fb++) { filterBtns[fb].style.display = 'none'; }
         }
 
         // Insert above the native home sections (Continue Watching / Next Up /
@@ -500,6 +527,175 @@
         }
     }
 
+    /* 'genres' | 'channels' when the Genres / Channels page is requested, else null. */
+    function currentBrowseKind() {
+        var hash = window.location.hash || '';
+        if (!/^#!?\/home(\.html)?([?&]|$)/.test(hash)) { return null; }
+        var m = hash.match(new RegExp('[?&]' + BROWSE_PARAM + '=(genres|channels)(&|$)'));
+        return m ? m[1] : null;
+    }
+
+    function apiJson(type, path, query) {
+        var api = getApiClient();
+        if (!api) { return Promise.reject(new Error('no ApiClient')); }
+        return api.ajax({ type: type, url: api.getUrl(path, query), dataType: 'json' });
+    }
+
+    var pinsCache = null;
+    function getPins() {
+        if (pinsCache) { return Promise.resolve(pinsCache); }
+        return apiJson('GET', 'Plugins/PhantomLibrary/Shelves/Pins').then(function (r) {
+            pinsCache = (r && r.Keys) || [];
+            return pinsCache;
+        }, function () { return []; });
+    }
+
+    function setPin(key, pinned) {
+        return apiJson('POST', 'Plugins/PhantomLibrary/Shelves/Pins', { key: key, pinned: pinned ? 'true' : 'false' }).then(function (r) {
+            pinsCache = (r && r.Keys) || [];
+            payloadCache = null;            // Home re-fetches with the new pins
+            return pinsCache;
+        });
+    }
+
+    function pinButton(key) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'phantomPinBtn phantomFullBtn';
+        function show(on) {
+            btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+            btn.textContent = on ? '\uD83D\uDCCC Pinned' : '\uD83D\uDCCC Pin to Home';
+        }
+        show(false);
+        getPins().then(function (pins) { show(pins.indexOf(key) >= 0); });
+        btn.addEventListener('click', function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            var next = btn.getAttribute('aria-pressed') !== 'true';
+            btn.disabled = true;
+            setPin(key, next).then(function (pins) { show(pins.indexOf(key) >= 0); }, function (err) { warn('pin failed', err); })
+                .then(function () { btn.disabled = false; });
+        });
+        return btn;
+    }
+
+    function renderBrowse(container, kind) {
+        var marker = 'browse:' + kind;
+        var existing = document.getElementById(FULL_ID);
+        if (existing && existing.getAttribute('data-key') === marker && existing.parentNode === container.parentNode) {
+            return;
+        }
+        removeFull();
+        ensureStyles();
+
+        var full = document.createElement('div');
+        full.id = FULL_ID;
+        full.setAttribute('data-key', marker);
+
+        var header = document.createElement('div');
+        header.className = 'phantomFullHeader';
+        var back = document.createElement('button');
+        back.type = 'button';
+        back.className = 'phantomFullBtn';
+        back.textContent = '\u2039 Back';
+        back.addEventListener('click', function () {
+            if (window.history.length > 1) { window.history.back(); } else { window.location.hash = '#/home'; }
+        });
+        header.appendChild(back);
+        var title = document.createElement('h1');
+        title.className = 'phantomFullTitle';
+        title.textContent = kind === 'genres' ? 'Genres' : 'Channels';
+        header.appendChild(title);
+        var other = document.createElement('a');
+        other.className = 'phantomFullBtn';
+        other.style.textDecoration = 'none';
+        other.href = '#/home?' + BROWSE_PARAM + '=' + (kind === 'genres' ? 'channels' : 'genres');
+        other.textContent = kind === 'genres' ? 'Channels' : 'Genres';
+        header.appendChild(other);
+        var filter = getFilter();
+        var filterBtns = [];
+        [['all', 'All'], ['movie', 'Movies'], ['tv', 'TV']].forEach(function (pair) {
+            var b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'phantomFullBtn';
+            b.textContent = pair[1];
+            b.setAttribute('aria-pressed', pair[0] === filter ? 'true' : 'false');
+            b.addEventListener('click', function () {
+                filter = pair[0];
+                setFilter(filter);
+                filterBtns.forEach(function (x) { x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); });
+                applyBrowseFilter();
+            });
+            filterBtns.push(b);
+            header.appendChild(b);
+        });
+        full.appendChild(header);
+
+        var grid = document.createElement('div');
+        grid.className = 'phantomBrowseGrid';
+        full.appendChild(grid);
+        var status = document.createElement('div');
+        status.className = 'phantomFullStatus';
+        status.textContent = 'Loading\u2026';
+        full.appendChild(status);
+
+        function applyBrowseFilter() {
+            var tiles = grid.querySelectorAll('.phantomBrowseTile');
+            for (var i = 0; i < tiles.length; i++) {
+                var t = tiles[i].getAttribute('data-media-type');
+                tiles[i].style.display = filter === 'all' || t === filter ? '' : 'none';
+            }
+        }
+
+        container.__phantomHiddenForFull = true;
+        container.style.display = 'none';
+        container.parentNode.insertBefore(full, container);
+        scrollingElement().scrollTop = 0;
+        try { back.focus({ preventScroll: true }); } catch (e) {}
+
+        apiJson('GET', 'Plugins/PhantomLibrary/Shelves/Catalog').then(function (catalog) {
+            if (!document.body.contains(full)) { return; }
+            var entries = (catalog && (kind === 'genres' ? catalog.Genres : catalog.Channels)) || [];
+            pinsCache = [];
+            entries.forEach(function (e) { if (e.Pinned) { pinsCache.push(e.Key); } });
+            status.textContent = entries.length ? '' : 'Nothing here yet.';
+            entries.forEach(function (e) {
+                var tile = document.createElement('div');
+                tile.className = 'phantomBrowseTile';
+                tile.setAttribute('data-media-type', mediaToken(e.MediaType));
+                var a = document.createElement('a');
+                a.href = fullHref(e.Key);
+                a.setAttribute('aria-label', e.Title + ' ' + mediaLabel(e.MediaType) + ', ' + e.Count + ' titles');
+                var poster = document.createElement('div');
+                poster.className = 'phantomCardPoster';
+                if (e.ImageUrl) { poster.setAttribute('data-src', cardImageUrl(e.ImageUrl)); }
+                a.appendChild(poster);
+                var name = document.createElement('div');
+                name.className = 'phantomBrowseName';
+                name.textContent = e.Title;
+                a.appendChild(name);
+                var meta = document.createElement('div');
+                meta.className = 'phantomBrowseMeta';
+                var chip = document.createElement('span');
+                chip.className = 'phantomShelfType phantomShelfType--' + mediaToken(e.MediaType);
+                chip.textContent = mediaLabel(e.MediaType);
+                meta.appendChild(chip);
+                var cnt = document.createElement('span');
+                cnt.textContent = e.Count + (e.Count === 1 ? ' title' : ' titles');
+                meta.appendChild(cnt);
+                a.appendChild(meta);
+                tile.appendChild(a);
+                tile.appendChild(pinButton(e.Key));
+                grid.appendChild(tile);
+                if (fullPosterObserver) { fullPosterObserver.observe(a); } else { setPoster(poster, true); }
+            });
+            applyBrowseFilter();
+        }, function (err) {
+            status.textContent = 'Could not load this page.';
+            warn('catalog fetch failed', err);
+        });
+    }
+
     function renderFull(container, key) {
         var existing = document.getElementById(FULL_ID);
         var unavailable = getIncludeUnavailable();
@@ -546,6 +742,9 @@
             if (live) { renderFull(live, key); }
         });
         header.appendChild(toggle);
+        var pin = pinButton(key);
+        pin.classList.remove('phantomPinBtn');
+        header.appendChild(pin);
         full.appendChild(header);
 
         var canvas = document.createElement('div');
@@ -724,9 +923,11 @@
     function maybeInject() {
         var container = homeContainer();
         var fullKey = currentFullKey();
-        if (!container || !fullKey) { removeFull(); }
+        var browseKind = fullKey ? null : currentBrowseKind();
+        if (!container || (!fullKey && !browseKind)) { removeFull(); }
         if (!container) { return; }                       // not on Home
         if (fullKey) { renderFull(container, fullKey); return; }
+        if (browseKind) { renderBrowse(container, browseKind); return; }
         if (container.querySelector('#' + SENTINEL_ID)) { return; } // already done
         fetchShelves().then(function (payload) {
             // Re-resolve the container: the SPA may have re-rendered Home while

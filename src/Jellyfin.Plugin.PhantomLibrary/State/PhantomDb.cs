@@ -2495,6 +2495,62 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
         return v is null or DBNull ? null : (string)v;
     }
 
+    /// <summary>
+    /// Catalogued titles of <paramref name="type"/> with no stored genres, most relevant
+    /// first (genre backfill worklist). Read-only.
+    /// </summary>
+    public async Task<IReadOnlyList<int>> ListTmdbIdsMissingGenresAsync(string type, int limit, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(type);
+        await using var conn = await OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"SELECT tmdb_id FROM tmdb_metadata
+            WHERE type=@type AND (genres_json IS NULL OR genres_json='' OR genres_json='[]')
+            ORDER BY relevance_score DESC, tmdb_id
+            LIMIT @limit;";
+        cmd.AddWithValue("@type", type);
+        cmd.AddWithValue("@limit", Math.Max(1, limit));
+        var ids = new List<int>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            ids.Add(Convert.ToInt32(reader.GetValue(0), System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        return ids;
+    }
+
+    /// <summary>
+    /// Stores genres for one title only when it has none yet (never overwrites). Returns
+    /// whether a row changed.
+    /// </summary>
+    public async Task<bool> SetGenresIfMissingAsync(int tmdbId, string type, IReadOnlyList<string> genres, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(type);
+        ArgumentNullException.ThrowIfNull(genres);
+        if (genres.Count == 0)
+        {
+            return false;
+        }
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenAsync(ct).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"UPDATE tmdb_metadata SET genres_json=@genres
+                WHERE tmdb_id=@id AND type=@type AND (genres_json IS NULL OR genres_json='' OR genres_json='[]');";
+            cmd.AddWithValue("@genres", System.Text.Json.JsonSerializer.Serialize(genres));
+            cmd.AddWithValue("@id", tmdbId);
+            cmd.AddWithValue("@type", type);
+            return await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false) > 0;
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
     public async Task SetMetaAsync(string key, string value, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);

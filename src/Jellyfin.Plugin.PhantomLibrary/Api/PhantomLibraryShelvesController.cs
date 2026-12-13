@@ -93,6 +93,45 @@ public sealed class ShelfPage
     public int LeanWindowTitles { get; init; }
 }
 
+/// <summary>One browsable genre or channel shelf on the Genres / Channels pages.</summary>
+public sealed class ShelfCatalogEntry
+{
+    /// <summary>Rail key (<c>{category}::{movie|tv}</c>) — opens the full-page shelf.</summary>
+    public required string Key { get; init; }
+
+    /// <summary>Shelf title (genre or channel name).</summary>
+    public required string Title { get; init; }
+
+    /// <summary>"Movie" or "Series".</summary>
+    public required string MediaType { get; init; }
+
+    /// <summary>Playable titles in the shelf.</summary>
+    public required int Count { get; init; }
+
+    /// <summary>Poster of the shelf's top title.</summary>
+    public string? ImageUrl { get; init; }
+
+    /// <summary>Whether the current user pinned it to Home.</summary>
+    public bool Pinned { get; init; }
+}
+
+/// <summary>The Genres / Channels navigation payload.</summary>
+public sealed class ShelfCatalog
+{
+    /// <summary>Every genre shelf (movies and TV).</summary>
+    public required IReadOnlyList<ShelfCatalogEntry> Genres { get; init; }
+
+    /// <summary>Every streaming-service / network shelf (movies and TV).</summary>
+    public required IReadOnlyList<ShelfCatalogEntry> Channels { get; init; }
+}
+
+/// <summary>The current user's pinned shelves.</summary>
+public sealed class ShelfPins
+{
+    /// <summary>Pinned rail keys.</summary>
+    public required IReadOnlyList<string> Keys { get; init; }
+}
+
 /// <summary>The <c>/Plugins/PhantomLibrary/Shelves</c> payload.</summary>
 public sealed class ShelvesResponse
 {
@@ -133,6 +172,9 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
     // built from — keeps the profile query O(recent), never O(catalogue).
     private const int PlayHistorySampleCap = 250;
 
+    // A favourite counts as much as two recent plays.
+    private const double FavouriteWeight = 2.0;
+
     // Display order for well-known rows; genre_* rows sort after these (alpha),
     // leaving_soon last. Unlisted keys fall between the two via a large default.
     private static readonly Dictionary<string, int> RowOrder = new Dictionary<string, int>(StringComparer.Ordinal)
@@ -151,6 +193,7 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
     private readonly ILibraryManager _libraryManager;
     private readonly IUserManager _userManager;
     private readonly Library.ProviderCollectionStore _collections;
+    private readonly Library.ShelfPinStore _pins;
     private readonly ILogger<PhantomLibraryShelvesController> _logger;
 
     /// <summary>Initializes a new instance of the <see cref="PhantomLibraryShelvesController"/> class.</summary>
@@ -158,14 +201,17 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
     /// <param name="libraryManager">Library manager for channel-item guid derivation + validation.</param>
     /// <param name="userManager">User manager for resolving the acting user's watch history.</param>
     /// <param name="collections">Current streaming-service / network membership.</param>
+    /// <param name="pins">Per-user pinned shelves.</param>
     /// <param name="logger">Logger.</param>
     public PhantomLibraryShelvesController(
         IEnumerable<IChannel> channels,
         ILibraryManager libraryManager,
         IUserManager userManager,
         Library.ProviderCollectionStore collections,
+        Library.ShelfPinStore pins,
         ILogger<PhantomLibraryShelvesController> logger)
     {
+        _pins = pins ?? throw new ArgumentNullException(nameof(pins));
         _collections = collections ?? throw new ArgumentNullException(nameof(collections));
         ArgumentNullException.ThrowIfNull(channels);
         _libraryManager = libraryManager ?? throw new ArgumentNullException(nameof(libraryManager));
@@ -260,13 +306,18 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
         // sensible default subset from the same selector.
         var maxRails = Math.Max(1, config.CuratedHomeMaxRails);
         var profile = BuildTasteProfile(userId, collections, ct);
+        var pins = await _pins.GetAsync(userId, ct).ConfigureAwait(false);
         var selected = HomeRailSelector.Select(
             rails,
             profile,
             maxRails,
             RowOrder,
-            Math.Max(0, config.CuratedHomeMaxCollectionRails),
-            RotationSeed(userId, DateTime.UtcNow));
+            new RotationOptions(
+                Math.Max(0, config.CuratedHomeMaxCollectionRails),
+                RotationSeed(userId, DateTime.UtcNow, config.CuratedHomeRotationHours),
+                config.CuratedHomeTemperature > 0 ? config.CuratedHomeTemperature : 0.35,
+                Math.Max(0, config.CuratedHomeInterestRails),
+                new HashSet<string>(pins, StringComparer.Ordinal)));
 
         var ordered = selected
             .Select(r => new ShelfRow
@@ -406,6 +457,144 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
         return (row.Title, members);
     }
 
+    /// <summary>Every genre and channel shelf available to the user (Genres / Channels pages).</summary>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The catalogue.</returns>
+    [HttpGet("Shelves/Catalog")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult<ShelfCatalog>> GetShelfCatalog(CancellationToken ct)
+    {
+        _ = TryGetCurrentUserId(out var userId);
+        var config = Plugin.Instance?.Configuration ?? new Configuration.PluginConfiguration();
+        var cacheKey = userId.ToString("N", CultureInfo.InvariantCulture);
+        var now = DateTimeOffset.UtcNow;
+        if (!CatalogCache.TryGetValue(cacheKey, out var cached) || cached.Expires <= now)
+        {
+            var entries = await BuildCatalogEntriesAsync(userId, config, CancellationToken.None).ConfigureAwait(false);
+            if (CatalogCache.Count >= FullShelfCacheMaxEntries)
+            {
+                CatalogCache.Clear();
+            }
+
+            cached = (entries, now + CatalogCacheTtl);
+            CatalogCache[cacheKey] = cached;
+        }
+
+        var pins = new HashSet<string>(await _pins.GetAsync(userId, ct).ConfigureAwait(false), StringComparer.Ordinal);
+        ShelfCatalogEntry WithPin(ShelfCatalogEntry e) => new()
+        {
+            Key = e.Key, Title = e.Title, MediaType = e.MediaType, Count = e.Count, ImageUrl = e.ImageUrl, Pinned = pins.Contains(e.Key),
+        };
+        return Ok(new ShelfCatalog
+        {
+            Genres = cached.Entries.Where(e => e.Key.StartsWith(CuratedRows.GenreKeyPrefix, StringComparison.Ordinal)).Select(WithPin).ToList(),
+            Channels = cached.Entries.Where(e => e.Key.StartsWith(Library.ProviderCollections.KeyPrefix, StringComparison.Ordinal)).Select(WithPin).ToList(),
+        });
+    }
+
+    /// <summary>The current user's pinned shelves.</summary>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The pins.</returns>
+    [HttpGet("Shelves/Pins")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult<ShelfPins>> GetPins(CancellationToken ct)
+    {
+        _ = TryGetCurrentUserId(out var userId);
+        return Ok(new ShelfPins { Keys = await _pins.GetAsync(userId, ct).ConfigureAwait(false) });
+    }
+
+    /// <summary>Pins or unpins a shelf on the current user's Home.</summary>
+    /// <param name="key">Rail key, <c>{category}::{movie|tv}</c>.</param>
+    /// <param name="pinned">Pin (true) or unpin (false).</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The resulting pins.</returns>
+    [HttpPost("Shelves/Pins")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public async Task<ActionResult<ShelfPins>> SetPin([FromQuery] string key, [FromQuery] bool pinned, CancellationToken ct)
+    {
+        if (!TryGetCurrentUserId(out var userId) || !TryParseRailKey(key, out _, out _))
+        {
+            return BadRequest();
+        }
+
+        return Ok(new ShelfPins { Keys = await _pins.SetAsync(userId, key, pinned, ct).ConfigureAwait(false) });
+    }
+
+    /// <summary>Admin: pins or unpins a shelf on another user's Home.</summary>
+    /// <param name="userId">Target user.</param>
+    /// <param name="key">Rail key.</param>
+    /// <param name="pinned">Pin or unpin.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The user's resulting pins.</returns>
+    [HttpPost("Admin/ShelfPins")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<ShelfPins>> SetPinForUser([FromQuery] Guid userId, [FromQuery] string key, [FromQuery] bool pinned, CancellationToken ct)
+    {
+        if (!TryParseRailKey(key, out _, out _))
+        {
+            return BadRequest();
+        }
+
+        if (_userManager.GetUserById(userId) is null)
+        {
+            return NotFound();
+        }
+
+        return Ok(new ShelfPins { Keys = await _pins.SetAsync(userId, key, pinned, ct).ConfigureAwait(false) });
+    }
+
+    private static readonly TimeSpan CatalogCacheTtl = TimeSpan.FromMinutes(10);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (IReadOnlyList<ShelfCatalogEntry> Entries, DateTimeOffset Expires)> CatalogCache = new(StringComparer.Ordinal);
+
+    private async Task<IReadOnlyList<ShelfCatalogEntry>> BuildCatalogEntriesAsync(Guid userId, Configuration.PluginConfiguration config, CancellationToken ct)
+    {
+        var collections = CollectionsFor(config);
+        var entries = new List<ShelfCatalogEntry>();
+
+        void Add(IReadOnlyList<CuratedRow> rows, string mediaType, string slug)
+        {
+            foreach (var row in rows)
+            {
+                if (!row.Key.StartsWith(CuratedRows.GenreKeyPrefix, StringComparison.Ordinal)
+                    && !row.Key.StartsWith(Library.ProviderCollections.KeyPrefix, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                entries.Add(new ShelfCatalogEntry
+                {
+                    Key = row.Key + "::" + slug,
+                    Title = row.Title,
+                    MediaType = mediaType,
+                    Count = row.Items.Count,
+                    ImageUrl = row.Items.FirstOrDefault(i => !string.IsNullOrEmpty(i.ImageUrl))?.ImageUrl,
+                });
+            }
+        }
+
+        if (_movies is not null)
+        {
+            Add(await _movies.BuildShelfRowsAsync(userId, int.MaxValue, false, collections, ct).ConfigureAwait(false), "Movie", "movie");
+        }
+
+        if (_shows is not null)
+        {
+            Add(await _shows.BuildShelfRowsAsync(userId, int.MaxValue, false, collections, ct).ConfigureAwait(false), "Series", "tv");
+        }
+
+        return entries
+            .OrderBy(e => e.Title, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(e => e.MediaType == "Movie" ? 0 : 1)
+            .ToList();
+    }
+
     internal static bool TryParseRailKey(string? key, out string category, out bool isSeries)
     {
         category = string.Empty;
@@ -430,6 +619,23 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
         category = key[..sep];
         isSeries = slug == "tv";
         return true;
+    }
+
+    /// <summary>Per user, per rotation period (<paramref name="hours"/>) seed: stable within a period.</summary>
+    internal static int RotationSeed(Guid userId, DateTime utcNow, int hours)
+    {
+        var periodHours = Math.Clamp(hours, 1, 24 * 14);
+        var period = (long)Math.Floor((utcNow - DateTime.UnixEpoch).TotalHours / periodHours);
+        unchecked
+        {
+            var h = 17;
+            foreach (var b in userId.ToByteArray())
+            {
+                h = (h * 31) + b;
+            }
+
+            return (h * 31) + (int)period;
+        }
     }
 
     /// <summary>Per user, per UTC day rotation seed (stable within a day).</summary>
@@ -493,38 +699,64 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
             return TasteProfile.Empty;
         }
 
+        // Favourites are explicit taste signals: they weigh more than any single play and
+        // include favourited series (not only watched episodes).
+        IReadOnlyList<BaseItem> favourites;
+        try
+        {
+            favourites = _libraryManager.GetItemList(new InternalItemsQuery(user)
+            {
+                IsFavorite = true,
+                IncludeItemTypes = new[] { BaseItemKind.Movie, BaseItemKind.Series, BaseItemKind.Episode },
+                Recursive = true,
+                Limit = PlayHistorySampleCap,
+                EnableTotalRecordCount = false,
+            }) ?? (IReadOnlyList<BaseItem>)Array.Empty<BaseItem>();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "taste-profile favourites query failed for user {UserId}; using plays only", userId);
+            favourites = Array.Empty<BaseItem>();
+        }
+
         var genreRaw = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         var collectionRaw = new Dictionary<string, double>(StringComparer.Ordinal);
         var seriesGenreCache = new Dictionary<Guid, string[]>();
         var seriesTmdbCache = new Dictionary<Guid, int?>();
-        int movieCount = 0;
-        int tvCount = 0;
-        var n = played.Count;
+        double movieCount = 0;
+        double tvCount = 0;
 
-        for (var i = 0; i < n; i++)
+        void Accumulate(BaseItem item, double weight)
         {
-            ct.ThrowIfCancellationRequested();
-            var item = played[i];
-
-            // Recency decay: most-recent play weighs 1.0, oldest in the sample 0.4.
-            var recency = 1.0 - (0.6 * i / Math.Max(1, n - 1));
-
             string[] genres;
             int? tmdb;
             bool isSeries;
             if (item is Episode episode)
             {
-                tvCount++;
                 genres = ResolveSeriesGenres(episode, seriesGenreCache);
                 tmdb = ResolveSeriesTmdb(episode, seriesTmdbCache);
                 isSeries = true;
             }
+            else if (item is Series series)
+            {
+                genres = series.Genres ?? Array.Empty<string>();
+                tmdb = TmdbIdOf(series, ChannelItemId.KindSeries);
+                isSeries = true;
+            }
             else
             {
-                movieCount++;
                 genres = item.Genres ?? Array.Empty<string>();
                 tmdb = TmdbIdOf(item, ChannelItemId.KindMovie);
                 isSeries = false;
+            }
+
+            if (isSeries)
+            {
+                tvCount += weight;
+            }
+            else
+            {
+                movieCount += weight;
             }
 
             if (tmdb is int id)
@@ -534,24 +766,37 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
                     if (collection.RankOf(isSeries, id) is not null)
                     {
                         var key = collection.Definition.Key;
-                        collectionRaw[key] = collectionRaw.TryGetValue(key, out var cw) ? cw + recency : recency;
+                        collectionRaw[key] = collectionRaw.TryGetValue(key, out var cw) ? cw + weight : weight;
                     }
                 }
             }
 
             foreach (var genre in genres)
             {
-                if (string.IsNullOrWhiteSpace(genre))
+                if (!string.IsNullOrWhiteSpace(genre))
                 {
-                    continue;
+                    genreRaw[genre] = genreRaw.TryGetValue(genre, out var w) ? w + weight : weight;
                 }
-
-                genreRaw[genre] = genreRaw.TryGetValue(genre, out var w) ? w + recency : recency;
             }
         }
 
+        var n = played.Count;
+        for (var i = 0; i < n; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            // Recency decay: most-recent play weighs 1.0, oldest in the sample 0.4.
+            Accumulate(played[i], 1.0 - (0.6 * i / Math.Max(1, n - 1)));
+        }
+
+        foreach (var favourite in favourites)
+        {
+            ct.ThrowIfCancellationRequested();
+            Accumulate(favourite, FavouriteWeight);
+        }
+
         var total = movieCount + tvCount;
-        if (total == 0)
+        if (total <= 0)
         {
             return TasteProfile.Empty;
         }
@@ -576,8 +821,8 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
             }
         }
 
-        var movieShare = (double)movieCount / total;
-        return new TasteProfile(normalized, movieShare, 1d - movieShare, total) { CollectionWeights = collectionWeights };
+        var movieShare = movieCount / total;
+        return new TasteProfile(normalized, movieShare, 1d - movieShare, played.Count + favourites.Count) { CollectionWeights = collectionWeights };
     }
 
     /// <summary>TMDB id of a played library or phantom item (provider id, else channel external id).</summary>

@@ -38,11 +38,25 @@ public static class TmdbHitMapper
             Overview: hit.Overview,
             PosterUrl: BuildImageUrl(hit.PosterPath),
             BackdropUrl: BuildImageUrl(hit.BackdropPath),
-            Genres: null,
+            Genres: GenresOf(hit, type),
             OfficialRating: null,
             CommunityRating: hit.VoteAverage,
             OriginalTitle: hit.OriginalTitle,
             FetchedAt: DateTimeOffset.UtcNow);
+    }
+
+    /// <summary>
+    /// Genre names from a list hit's TMDB genre ids (movie or TV table by <paramref name="type"/>),
+    /// or null when TMDB sent none — the catalogue upsert only fills a missing genres_json, so
+    /// null never erases genres already known from a details fetch.
+    /// </summary>
+    public static string[]? GenresOf(TmdbSearchHit hit, string type)
+    {
+        ArgumentNullException.ThrowIfNull(hit);
+        var names = string.Equals(type, "series", StringComparison.Ordinal)
+            ? TmdbGenres.ResolveSeriesGenres(hit.GenreIds)
+            : TmdbGenres.ResolveMovieGenres(hit.GenreIds);
+        return names.Length > 0 ? names : null;
     }
 
     /// <summary>Extracts the four-digit year prefix from a TMDB date string (yyyy-MM-dd).</summary>

@@ -174,15 +174,119 @@ public sealed class ShelvesProvidersSearchTests : IDisposable
     }
 
     [Fact]
-    public void Select_StrongAffinity_SurvivesRotationJitter()
+    public void Select_TemperatureSampling_FavoursAffinity_ButStillExplores()
     {
         var rails = Enumerable.Range(0, 10).Select(i => Rail(CuratedRows.GenreKeyPrefix + "g" + i, "G" + i)).ToList();
         var profile = new TasteProfile(new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase) { ["G7"] = 1.0 }, 1, 0, 5);
-        for (var seed = 0; seed < 50; seed++)
+        var picks = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (var seed = 0; seed < 400; seed++)
         {
-            Assert.Contains(HomeRailSelector.Select(rails, profile, 1, Order, int.MaxValue, seed), r => r.Title == "G7");
+            var chosen = Assert.Single(HomeRailSelector.Select(rails, profile, 1, Order, new RotationOptions(RotationSeed: seed, MinInterestRails: 1)));
+            picks[chosen.Title] = picks.TryGetValue(chosen.Title, out var c) ? c + 1 : 1;
         }
+
+        // exp(1.3/.35) vs 9 x exp(.3/.35): the favourite genre wins ~2/3 of draws, others the rest.
+        Assert.InRange(picks["G7"], 200, 330);
+        Assert.True(picks.Count >= 6, "unfamiliar genres should still be drawn sometimes");
+
+        // Lower temperature = more exploitation.
+        var cold = Enumerable.Range(0, 400).Count(seed =>
+            HomeRailSelector.Select(rails, profile, 1, Order, new RotationOptions(RotationSeed: seed, Temperature: 0.1, MinInterestRails: 1)).Single().Title == "G7");
+        Assert.True(cold > picks["G7"]);
     }
+
+    [Fact]
+    public void Select_PinsAlwaysShow_SpotlightsLeaveRoomForInterests()
+    {
+        var rails = new List<RailCandidate>
+        {
+            Rail(CuratedRows.KeyAvailableNow, "Available now"),
+            Rail(CuratedRows.KeyAvailableNow, "Available now", "Series"),
+            Rail(CuratedRows.KeyForYou, "For you"),
+            Rail(CuratedRows.KeyTrending, "Trending"),
+            Rail(CuratedRows.KeyPopular, "Popular"),
+            Rail(CuratedRows.GenreKeyPrefix + "crime", "Crime"),
+            Rail(CuratedRows.GenreKeyPrefix + "drama", "Drama"),
+            Rail("coll_provider_11", "MUBI"),
+        };
+        var options = new RotationOptions(
+            MaxCollectionRails: 0,                  // even with collections capped to zero...
+            RotationSeed: 42,
+            MinInterestRails: 2,
+            PinnedKeys: new HashSet<string>(StringComparer.Ordinal) { "coll_provider_11::movie" });
+
+        var picked = HomeRailSelector.Select(rails, TasteProfile.Empty, 5, Order, options);
+
+        Assert.Equal(5, picked.Count);
+        Assert.Equal("coll_provider_11::movie", picked[0].Key);            // ...a pin is kept, shown first
+        Assert.Equal(2, picked.Count(r => r.Category.StartsWith(CuratedRows.GenreKeyPrefix, StringComparison.Ordinal)));
+        Assert.Equal(2, picked.Count(r => r.Category is CuratedRows.KeyAvailableNow or CuratedRows.KeyForYou or CuratedRows.KeyTrending or CuratedRows.KeyPopular));
+    }
+
+    [Fact]
+    public void RotationSeed_IsStableWithinAPeriod_AndChangesAcrossPeriods()
+    {
+        var user = Guid.NewGuid();
+        var t0 = new DateTime(2026, 12, 13, 0, 30, 0, DateTimeKind.Utc);
+        Assert.Equal(PhantomLibraryShelvesController.RotationSeed(user, t0, 12), PhantomLibraryShelvesController.RotationSeed(user, t0.AddHours(11), 12));
+        Assert.NotEqual(PhantomLibraryShelvesController.RotationSeed(user, t0, 12), PhantomLibraryShelvesController.RotationSeed(user, t0.AddHours(12), 12));
+        Assert.NotEqual(PhantomLibraryShelvesController.RotationSeed(user, t0, 12), PhantomLibraryShelvesController.RotationSeed(Guid.NewGuid(), t0, 12));
+    }
+
+    [Fact]
+    public async Task PinStore_PinsUnpinsPerUser_InPluginMeta()
+    {
+        var store = new ShelfPinStore(_db);
+        var honey = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        Assert.Empty(await store.GetAsync(honey, CancellationToken.None));
+
+        await store.SetAsync(honey, "coll_provider_11::movie", true, CancellationToken.None);
+        await store.SetAsync(honey, "genre_crime::tv", true, CancellationToken.None);
+        await store.SetAsync(honey, "coll_provider_11::movie", true, CancellationToken.None);   // idempotent
+        Assert.Equal(new[] { "coll_provider_11::movie", "genre_crime::tv" }, await store.GetAsync(honey, CancellationToken.None));
+        Assert.Empty(await store.GetAsync(other, CancellationToken.None));
+
+        await store.SetAsync(honey, "genre_crime::tv", false, CancellationToken.None);
+        Assert.Equal(new[] { "coll_provider_11::movie" }, await store.GetAsync(honey, CancellationToken.None));
+    }
+
+    [Fact]
+    public void HitMapper_ResolvesMovieAndSeriesGenres()
+    {
+        var movie = TmdbHitMapper.MapSearchHitToMetadata(Hit(1, "M") with { GenreIds = new[] { 80, 18 } }, "movie");
+        Assert.Equal(new[] { "Crime", "Drama" }, movie.Genres);
+        var series = TmdbHitMapper.MapSearchHitToMetadata(Hit(2, "S") with { GenreIds = new[] { 80, 10765, 999999 } }, "series");
+        Assert.Equal(new[] { "Crime", "Sci-Fi & Fantasy" }, series.Genres);
+        Assert.Null(TmdbHitMapper.MapSearchHitToMetadata(Hit(3, "N"), "series").Genres);
+    }
+
+    [Fact]
+    public async Task GenreBackfill_FillsOnlyMissing_SeriesFromDetails_AndSkipsTitlesTmdbHasNoGenresFor()
+    {
+        await _db.UpsertCatalogueHitsAsync(new[]
+        {
+            TmdbHitMapper.MapSearchHitToMetadata(Hit(10, "No genres yet"), "series"),
+            TmdbHitMapper.MapSearchHitToMetadata(Hit(11, "TMDB has none"), "series"),
+            TmdbHitMapper.MapSearchHitToMetadata(Hit(12, "Already has") with { GenreIds = new[] { 35 } }, "series"),
+        }, 2, DateTimeOffset.UtcNow, CancellationToken.None);
+        var tmdb = new Mock<ITmdbClient>();
+        tmdb.Setup(t => t.GetSeriesAsync(10, null, It.IsAny<CancellationToken>())).ReturnsAsync(SeriesDetails(10, "Crime", "Drama"));
+        tmdb.Setup(t => t.GetSeriesAsync(11, null, It.IsAny<CancellationToken>())).ReturnsAsync(SeriesDetails(11));
+        var worker = new GenreBackfillWorker(tmdb.Object, _db, NullLogger<GenreBackfillWorker>.Instance, () => new PluginConfiguration(), TimeSpan.Zero, TimeSpan.Zero);
+
+        Assert.Equal(1, await worker.RunBatchAsync("series", CancellationToken.None));
+        Assert.Equal(new[] { "Crime", "Drama" }, (await _db.GetTmdbMetadataAsync(10, "series", CancellationToken.None))!.Genres);
+        Assert.Equal(new[] { "Comedy" }, (await _db.GetTmdbMetadataAsync(12, "series", CancellationToken.None))!.Genres);
+        tmdb.Verify(t => t.GetSeriesAsync(12, It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+
+        // Second pass: nothing left to fill, and the genre-less title is not looked up again.
+        Assert.Equal(0, await worker.RunBatchAsync("series", CancellationToken.None));
+        tmdb.Verify(t => t.GetSeriesAsync(11, It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    private static TmdbSeriesDetails SeriesDetails(int id, params string[] genres)
+        => new(id, "S" + id, null, null, null, null, "2020-01-01", 7, 10, genres, "Returning Series", 1, 1, Array.Empty<string>(), null);
 
     [Theory]
     [InlineData("coll_provider_11::movie", "coll_provider_11", false, true)]
@@ -323,7 +427,7 @@ public sealed class ShelvesProvidersSearchTests : IDisposable
         tmdb.Setup(t => t.SearchSeriesAsync("WITCHES", null, null, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new[] { Hit(777, "Witches Show") });
 
-        var result = await svc.ImportTermAsync("WITCHES", CancellationToken.None);
+        var result = (await svc.ImportAsync("Witches", TimeSpan.FromSeconds(10), CancellationToken.None))!;
 
         Assert.Equal(2, result.Imported);
         Assert.Equal(1, result.AlreadyKnown);
@@ -333,7 +437,10 @@ public sealed class ShelvesProvidersSearchTests : IDisposable
         Assert.Equal(1, await _db.CountCatalogueItemsAsync("series", SearchImportService.SourceUserSearch, CancellationToken.None));
         refresh.Verify(r => r.RefreshChannelItemAsync(ChannelIds.Movies, "movie_1276031", It.Is<ChannelItemRefreshOptions>(o => o.ForceUpdate), It.IsAny<CancellationToken>()), Times.Once);
         refresh.Verify(r => r.RefreshChannelItemAsync(ChannelIds.Shows, "series_777", It.Is<ChannelItemRefreshOptions>(o => o.ForceUpdate), It.IsAny<CancellationToken>()), Times.Once);
-        refresh.Verify(r => r.RefreshChannelItemAsync(It.IsAny<Guid>(), "movie_100", It.IsAny<ChannelItemRefreshOptions>(), It.IsAny<CancellationToken>()), Times.Never);
+        // The already-catalogued hit is not re-catalogued, but its Jellyfin item is still ensured
+        // (this test has no library manager, so every hit counts as missing).
+        Assert.Equal(1, await _db.CountCatalogueItemsAsync("movie", 2, CancellationToken.None));
+        refresh.Verify(r => r.RefreshChannelItemAsync(ChannelIds.Movies, "movie_100", It.IsAny<ChannelItemRefreshOptions>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -374,6 +481,32 @@ public sealed class ShelvesProvidersSearchTests : IDisposable
         }
 
         Assert.NotNull(await _db.GetTmdbMetadataAsync(9, "movie", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Import_EverySearch_RecreatesMissingItems_ForAlreadyCatalogedHits()
+    {
+        // The Witches regression: catalogued on the first search, its Jellyfin item later removed
+        // by core's channel refresh; later searches must recreate it, not skip it as "known".
+        var tmdb = new Mock<ITmdbClient>();
+        tmdb.Setup(t => t.SearchMoviesAsync(It.IsAny<string>(), null, null, It.IsAny<CancellationToken>())).ReturnsAsync(new[] { Hit(1276031, "Witches") });
+        tmdb.Setup(t => t.SearchSeriesAsync(It.IsAny<string>(), null, null, It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<TmdbSearchHit>());
+        var refresh = new Mock<IChannelItemRefreshManager>();
+        var library = new Mock<MediaBrowser.Controller.Library.ILibraryManager>();
+        var itemId = Guid.NewGuid();
+        library.Setup(l => l.GetNewItemId("movie_1276031" + ChannelIds.MoviesName + "16", typeof(MediaBrowser.Controller.Entities.Movies.Movie))).Returns(itemId);
+        MediaBrowser.Controller.Entities.BaseItem? existing = null;
+        library.Setup(l => l.GetItemById(itemId)).Returns(() => existing);
+        var svc = new SearchImportService(tmdb.Object, _db, refresh.Object, new ChannelStateProvider(_db), NullLogger<SearchImportService>.Instance, () => new PluginConfiguration(), () => DateTimeOffset.UtcNow, library.Object);
+
+        await svc.ImportAsync("witches", TimeSpan.FromSeconds(5), CancellationToken.None);   // imports + creates
+        existing = new MediaBrowser.Controller.Entities.Movies.Movie { Id = itemId };
+        await svc.ImportAsync("witches", TimeSpan.FromSeconds(5), CancellationToken.None);   // item present: nothing to do
+        existing = null;                                                                        // removed by a channel refresh
+        await svc.ImportAsync("witches", TimeSpan.FromSeconds(5), CancellationToken.None);   // recreated
+
+        refresh.Verify(r => r.RefreshChannelItemAsync(ChannelIds.Movies, "movie_1276031", It.IsAny<ChannelItemRefreshOptions>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+        tmdb.Verify(t => t.SearchMoviesAsync(It.IsAny<string>(), null, null, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Theory]

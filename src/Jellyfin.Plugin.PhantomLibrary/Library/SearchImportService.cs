@@ -18,7 +18,14 @@ namespace Jellyfin.Plugin.PhantomLibrary.Library;
 /// <param name="Term">Normalised search term.</param>
 /// <param name="Imported">Titles newly written to the catalogue (and created as Jellyfin items).</param>
 /// <param name="AlreadyKnown">TMDB hits the catalogue already had.</param>
-public sealed record SearchImportResult(string Term, int Imported, int AlreadyKnown);
+public sealed record SearchImportResult(string Term, int Imported, int AlreadyKnown)
+{
+    /// <summary>Gets the catalogued movie hits for the term (TMDB order).</summary>
+    public IReadOnlyList<int> MovieIds { get; init; } = Array.Empty<int>();
+
+    /// <summary>Gets the catalogued series hits for the term (TMDB order).</summary>
+    public IReadOnlyList<int> SeriesIds { get; init; } = Array.Empty<int>();
+}
 
 /// <summary>
 /// User-driven import outside the discovery process: a search term is looked up on TMDB
@@ -43,10 +50,12 @@ public class SearchImportService
     private readonly PhantomDb _db;
     private readonly IChannelItemRefreshManager _refresh;
     private readonly ChannelStateProvider _state;
+    private readonly MediaBrowser.Controller.Library.ILibraryManager? _library;
     private readonly ILogger<SearchImportService> _logger;
     private readonly Func<PluginConfiguration> _config;
     private readonly Func<DateTimeOffset> _now;
     private readonly ConcurrentDictionary<string, (Task<SearchImportResult> Task, DateTimeOffset Started)> _terms = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Task> _creating = new(StringComparer.Ordinal);
 
     /// <summary>Initializes a new instance of the <see cref="SearchImportService"/> class.</summary>
     public SearchImportService(
@@ -54,8 +63,9 @@ public class SearchImportService
         PhantomDb db,
         IChannelItemRefreshManager refresh,
         ChannelStateProvider state,
+        MediaBrowser.Controller.Library.ILibraryManager library,
         ILogger<SearchImportService> logger)
-        : this(tmdb, db, refresh, state, logger, () => Plugin.Instance?.Configuration ?? new PluginConfiguration(), () => DateTimeOffset.UtcNow)
+        : this(tmdb, db, refresh, state, logger, () => Plugin.Instance?.Configuration ?? new PluginConfiguration(), () => DateTimeOffset.UtcNow, library)
     {
     }
 
@@ -66,8 +76,10 @@ public class SearchImportService
         ChannelStateProvider state,
         ILogger<SearchImportService> logger,
         Func<PluginConfiguration> config,
-        Func<DateTimeOffset> now)
+        Func<DateTimeOffset> now,
+        MediaBrowser.Controller.Library.ILibraryManager? library = null)
     {
+        _library = library;
         _tmdb = tmdb ?? throw new ArgumentNullException(nameof(tmdb));
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _refresh = refresh ?? throw new ArgumentNullException(nameof(refresh));
@@ -124,8 +136,51 @@ public class SearchImportService
                 ? (RunAsync(term), now)
                 : existing);
 
-        var winner = await Task.WhenAny(entry.Task, Task.Delay(maxWait, ct)).ConfigureAwait(false);
-        return winner == entry.Task && entry.Task.IsCompletedSuccessfully ? entry.Task.Result : null;
+        var waitFor = EnsureAfterAsync(entry.Task);
+        var winner = await Task.WhenAny(waitFor, Task.Delay(maxWait, ct)).ConfigureAwait(false);
+        return winner == waitFor && waitFor.IsCompletedSuccessfully ? waitFor.Result : null;
+    }
+
+    /// <summary>
+    /// After the (possibly cached) TMDB import, make sure every hit has a Jellyfin item. Runs on
+    /// every search, not once per term: an item for an already-catalogued title can be removed
+    /// later by core's channel refresh (titles with no source have no persistent parent until
+    /// the "Not yet available" folder is on), and re-importing would skip it as known.
+    /// </summary>
+    private async Task<SearchImportResult> EnsureAfterAsync(Task<SearchImportResult> import)
+    {
+        var result = await import.ConfigureAwait(false);
+        foreach (var id in result.MovieIds)
+        {
+            await EnsureItemAsync(ChannelIds.Movies, ChannelIds.MoviesName, ChannelItemId.ForMovie(id).Encode(), typeof(MediaBrowser.Controller.Entities.Movies.Movie)).ConfigureAwait(false);
+        }
+
+        foreach (var id in result.SeriesIds)
+        {
+            await EnsureItemAsync(ChannelIds.Shows, ChannelIds.ShowsName, ChannelItemId.ForSeries(id).Encode(), typeof(MediaBrowser.Controller.Entities.TV.Series)).ConfigureAwait(false);
+        }
+
+        return result;
+    }
+
+    private async Task EnsureItemAsync(Guid channelId, string channelName, string externalId, Type itemType)
+    {
+        if (_library is not null
+            && _library.GetItemById(_library.GetNewItemId(externalId + channelName + "16", itemType)) is not null)
+        {
+            return;
+        }
+
+        // Concurrent search requests (jellyfin-web fires several per search) share one creation.
+        var creation = _creating.GetOrAdd(externalId, _ => CreateItemAsync(channelId, externalId, CancellationToken.None));
+        try
+        {
+            await creation.ConfigureAwait(false);
+        }
+        finally
+        {
+            _creating.TryRemove(new KeyValuePair<string, Task>(externalId, creation));
+        }
     }
 
     private Task<SearchImportResult> RunAsync(string term)
@@ -166,18 +221,12 @@ public class SearchImportService
             _state.BumpDataVersion(ChannelStateProvider.KindShows);
         }
 
-        // Create the Jellyfin items now so the search that triggered this finds them.
-        foreach (var id in newMovies)
+        // Jellyfin items are created by EnsureAfterAsync (for new and already-known hits alike).
+        var result = new SearchImportResult(term, newMovies.Count + newSeries.Count, knownMovies + knownSeries)
         {
-            await CreateItemAsync(ChannelIds.Movies, ChannelItemId.ForMovie(id).Encode(), ct).ConfigureAwait(false);
-        }
-
-        foreach (var id in newSeries)
-        {
-            await CreateItemAsync(ChannelIds.Shows, ChannelItemId.ForSeries(id).Encode(), ct).ConfigureAwait(false);
-        }
-
-        var result = new SearchImportResult(term, newMovies.Count + newSeries.Count, knownMovies + knownSeries);
+            MovieIds = movieHits.Take(max).Select(h => h.Id).Distinct().ToList(),
+            SeriesIds = seriesHits.Take(max).Select(h => h.Id).Distinct().ToList(),
+        };
         if (result.Imported > 0)
         {
             _logger.LogInformation(

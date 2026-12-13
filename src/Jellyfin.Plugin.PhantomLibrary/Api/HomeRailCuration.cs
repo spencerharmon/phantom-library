@@ -93,23 +93,9 @@ public static class HomeRailSelector
         TasteProfile profile,
         int maxRails,
         IReadOnlyDictionary<string, int> displayOrder)
-        => Select(all, profile, maxRails, displayOrder, int.MaxValue, rotationSeed: null);
+        => Select(all, profile, maxRails, displayOrder, new RotationOptions(MinInterestRails: 0));
 
-    /// <summary>
-    /// Select and order the Home rails for a user, rotating genre and streaming-service /
-    /// network rails by viewing history.
-    /// </summary>
-    /// <param name="all">Every candidate rail (both media types).</param>
-    /// <param name="profile">The user's taste profile.</param>
-    /// <param name="maxRails">Hard cap on rails returned (clamped to ≥1).</param>
-    /// <param name="displayOrder">Category → display rank (lower first).</param>
-    /// <param name="maxCollectionRails">Cap on streaming-service / network rails among the result.</param>
-    /// <param name="rotationSeed">
-    /// Per user+day seed. When set, genre and collection rails get a small deterministic jitter
-    /// (≤ <see cref="RotationJitter"/>) so near-equal rails rotate in and out day to day; strong
-    /// affinities still dominate. Null = no jitter.
-    /// </param>
-    /// <returns>The chosen rails in display order.</returns>
+    /// <summary>Compatibility overload (no pins, default temperature/interest slots).</summary>
     public static IReadOnlyList<RailCandidate> Select(
         IReadOnlyList<RailCandidate> all,
         TasteProfile profile,
@@ -117,69 +103,161 @@ public static class HomeRailSelector
         IReadOnlyDictionary<string, int> displayOrder,
         int maxCollectionRails,
         int? rotationSeed)
+        => Select(all, profile, maxRails, displayOrder, new RotationOptions(maxCollectionRails, rotationSeed, MinInterestRails: 0));
+
+    /// <summary>
+    /// Select and order the Home rails for a user.
+    /// <list type="number">
+    ///   <item>Pinned rails (the user's own choices) are always kept.</item>
+    ///   <item>Spotlight rails (Available now, For you, …) are taken by score, but leave at
+    ///   least <see cref="RotationOptions.MinInterestRails"/> slots.</item>
+    ///   <item>Interest rails (genres, streaming services / networks) fill the rest. With a
+    ///   rotation seed they are <b>sampled without replacement</b> with probability ∝
+    ///   exp(score / temperature) (Gumbel-top-k): the user's frequent genres and channels are
+    ///   most likely, unfamiliar ones still appear sometimes, and the draw is stable within a
+    ///   rotation period and changes in the next. Without a seed the highest scores win.</item>
+    /// </list>
+    /// </summary>
+    /// <param name="all">Every candidate rail (both media types).</param>
+    /// <param name="profile">The user's taste profile.</param>
+    /// <param name="maxRails">Hard cap on rails returned (clamped to ≥1; pins always fit).</param>
+    /// <param name="displayOrder">Category → display rank (lower first).</param>
+    /// <param name="options">Rotation knobs.</param>
+    /// <returns>The chosen rails in display order.</returns>
+    public static IReadOnlyList<RailCandidate> Select(
+        IReadOnlyList<RailCandidate> all,
+        TasteProfile profile,
+        int maxRails,
+        IReadOnlyDictionary<string, int> displayOrder,
+        RotationOptions options)
     {
         ArgumentNullException.ThrowIfNull(all);
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentNullException.ThrowIfNull(displayOrder);
-        var cap = Math.Max(1, maxRails);
-
+        ArgumentNullException.ThrowIfNull(options);
         if (all.Count == 0)
         {
             return Array.Empty<RailCandidate>();
         }
 
+        var pinnedKeys = options.PinnedKeys ?? (IReadOnlySet<string>)new HashSet<string>(StringComparer.Ordinal);
+        var cap = Math.Max(Math.Max(1, maxRails), all.Count(r => pinnedKeys.Contains(r.Key)));
+        var collectionCap = Math.Max(0, options.MaxCollectionRails);
+
         // Score every rail, keeping its incoming index for a stable tie-break.
         var scored = all
-            .Select((rail, index) => (rail, index, score: Score(rail, profile) + Jitter(rail, rotationSeed)))
+            .Select((rail, index) => (rail, index, score: Score(rail, profile)))
             .OrderByDescending(t => t.score)
             .ThenBy(t => t.index)
             .ToList();
 
-        // Collection rails beyond their own cap never compete for slots.
-        var collectionCap = Math.Max(0, maxCollectionRails);
+        var kept = new List<(RailCandidate Rail, int Index)>();
+        var keptKeys = new HashSet<string>(StringComparer.Ordinal);
         var collectionsTaken = 0;
-        var eligible = new List<(RailCandidate rail, int index, double score)>(scored.Count);
-        foreach (var t in scored)
+
+        void Keep((RailCandidate rail, int index, double score) t)
         {
+            kept.Add((t.rail, t.index));
+            keptKeys.Add(t.rail.Key);
             if (IsCollection(t.rail))
             {
-                if (collectionsTaken >= collectionCap)
+                collectionsTaken++;
+            }
+        }
+
+        // 1. Pins.
+        foreach (var t in scored.Where(t => pinnedKeys.Contains(t.rail.Key)))
+        {
+            Keep(t);
+        }
+
+        if (options.RotationSeed is int seed)
+        {
+            // 2. Spotlights by score, leaving room for interests (when interests exist).
+            var interestPool = scored.Where(t => !keptKeys.Contains(t.rail.Key) && !SpotlightBase.ContainsKey(t.rail.Category)).ToList();
+            var reserve = Math.Min(Math.Max(0, options.MinInterestRails), interestPool.Count);
+            foreach (var t in scored.Where(t => !keptKeys.Contains(t.rail.Key) && SpotlightBase.ContainsKey(t.rail.Category)))
+            {
+                if (kept.Count >= cap - reserve)
+                {
+                    break;
+                }
+
+                Keep(t);
+            }
+
+            // 3. Interests sampled without replacement, P ∝ exp(score / T) (Gumbel-top-k).
+            var temperature = Math.Max(0.01, options.Temperature);
+            var drawn = interestPool
+                .Select(t => (t, key: (t.score / temperature) + Gumbel(seed, t.rail.Key)))
+                .OrderByDescending(x => x.key)
+                .ThenBy(x => x.t.index)
+                .Select(x => x.t);
+            foreach (var t in drawn)
+            {
+                if (kept.Count >= cap)
+                {
+                    break;
+                }
+
+                if (IsCollection(t.rail) && collectionsTaken >= collectionCap)
                 {
                     continue;
                 }
 
-                collectionsTaken++;
+                Keep(t);
             }
 
-            eligible.Add(t);
+            // 4. Spotlights may use slots interests could not fill.
+            foreach (var t in scored.Where(t => !keptKeys.Contains(t.rail.Key) && SpotlightBase.ContainsKey(t.rail.Category)))
+            {
+                if (kept.Count >= cap)
+                {
+                    break;
+                }
+
+                Keep(t);
+            }
+        }
+        else
+        {
+            // No seed: the original single ranking by score (spotlights and interests
+            // compete directly), with pins and the collection cap applied.
+            foreach (var t in scored.Where(t => !keptKeys.Contains(t.rail.Key)))
+            {
+                if (kept.Count >= cap)
+                {
+                    break;
+                }
+
+                if (IsCollection(t.rail) && collectionsTaken >= collectionCap)
+                {
+                    continue;
+                }
+
+                Keep(t);
+            }
         }
 
-        scored = eligible;
-
-        List<(RailCandidate Rail, int Index)> kept = scored
-            .Take(cap)
-            .Select(t => (t.rail, t.index))
-            .ToList();
-
         // Keep the filter toggle meaningful: if the user demonstrably watches a
-        // media type (share ≥ 15%) but truncation dropped every rail of it,
-        // swap the lowest-scoring kept rail for the best available rail of the
+        // media type (share ≥ 15%) but selection dropped every rail of it,
+        // swap the lowest-priority unpinned rail for the best rail of the
         // missing type. Cold-start (SampleCount 0) uses neutral 50/50 shares so
         // both types are guaranteed representation here too.
         if (profile.MovieShare >= 0.15)
         {
-            EnsureTypePresence(kept, scored, "Movie");
+            EnsureTypePresence(kept, scored, "Movie", pinnedKeys);
         }
 
         if (profile.TvShare >= 0.15)
         {
-            EnsureTypePresence(kept, scored, "Series");
+            EnsureTypePresence(kept, scored, "Series", pinnedKeys);
         }
 
-        // Final display order: by category rank, then movies before TV, then
-        // title — so the two type variants of a category sit together.
+        // Final display order: pins first, then by category rank, movies before TV, title.
         return kept
-            .OrderBy(k => displayOrder.TryGetValue(k.Rail.Category, out var o) ? o : IsCollection(k.Rail) ? 60 : 50)
+            .OrderBy(k => pinnedKeys.Contains(k.Rail.Key) ? 0 : 1)
+            .ThenBy(k => displayOrder.TryGetValue(k.Rail.Category, out var o) ? o : IsCollection(k.Rail) ? 60 : 50)
             .ThenBy(k => k.Rail.MediaType == "Movie" ? 0 : 1)
             .ThenBy(k => k.Rail.Title, StringComparer.OrdinalIgnoreCase)
             .Select(k => k.Rail)
@@ -218,24 +296,16 @@ public static class HomeRailSelector
         return categoryBase * typeMultiplier;
     }
 
-    /// <summary>Upper bound of the per-day rotation jitter added to genre / collection rails.</summary>
-    public const double RotationJitter = 0.12;
-
     private static bool IsCollection(RailCandidate rail)
         => rail.Category.StartsWith(Library.ProviderCollections.KeyPrefix, StringComparison.Ordinal);
 
-    private static double Jitter(RailCandidate rail, int? seed)
+    /// <summary>Deterministic standard Gumbel noise for (seed, rail key).</summary>
+    internal static double Gumbel(int seed, string key)
     {
-        if (seed is null || SpotlightBase.ContainsKey(rail.Category))
-        {
-            return 0d;
-        }
-
-        // FNV-1a over seed + key: stable within a day, independent across rails.
         unchecked
         {
-            var h = 2166136261u ^ (uint)seed.Value;
-            foreach (var ch in rail.Key)
+            var h = 2166136261u ^ (uint)seed;
+            foreach (var ch in key)
             {
                 h = (h ^ ch) * 16777619u;
             }
@@ -243,33 +313,54 @@ public static class HomeRailSelector
             h ^= h >> 15;
             h *= 2246822519u;
             h ^= h >> 13;
-            return (h % 10_000) / 10_000d * RotationJitter;
+            h *= 3266489917u;
+            h ^= h >> 16;
+            var u = (h + 0.5) / 4294967296.0; // (0,1)
+            return -Math.Log(-Math.Log(u));
         }
     }
 
     private static void EnsureTypePresence(
         List<(RailCandidate Rail, int Index)> kept,
-        List<(RailCandidate Rail, int Index, double Score)> scored,
-        string mediaType)
+        List<(RailCandidate rail, int index, double score)> scored,
+        string mediaType,
+        IReadOnlySet<string> pinned)
     {
         if (kept.Any(k => k.Rail.MediaType == mediaType))
         {
             return;
         }
 
-        var candidate = scored.FirstOrDefault(t => t.Rail.MediaType == mediaType);
-        if (candidate.Rail is null)
+        var keptKeys = new HashSet<string>(kept.Select(k => k.Rail.Key), StringComparer.Ordinal);
+        var candidate = scored.FirstOrDefault(t => t.rail.MediaType == mediaType && !keptKeys.Contains(t.rail.Key));
+        if (candidate.rail is null)
         {
             return; // no rail of this type exists at all
         }
 
-        // Evict the lowest-scoring kept rail (last, since kept is score-ordered)
-        // and insert the missing type's best rail.
-        if (kept.Count > 0)
+        // Evict the last-chosen unpinned rail (lowest priority) and insert the missing type's best rail.
+        for (var i = kept.Count - 1; i >= 0; i--)
         {
-            kept.RemoveAt(kept.Count - 1);
+            if (!pinned.Contains(kept[i].Rail.Key))
+            {
+                kept.RemoveAt(i);
+                break;
+            }
         }
 
-        kept.Add((candidate.Rail, candidate.Index));
+        kept.Add((candidate.rail, candidate.index));
     }
 }
+
+/// <summary>Home rail rotation knobs.</summary>
+/// <param name="MaxCollectionRails">Cap on streaming-service / network rails (pins excluded from the cap check order).</param>
+/// <param name="RotationSeed">Per user + rotation-period seed; null = deterministic top scores.</param>
+/// <param name="Temperature">Sampling temperature: higher explores more (default 0.35).</param>
+/// <param name="MinInterestRails">Slots reserved for genre / channel rails (default 6).</param>
+/// <param name="PinnedKeys">Rail keys the user pinned to Home.</param>
+public sealed record RotationOptions(
+    int MaxCollectionRails = int.MaxValue,
+    int? RotationSeed = null,
+    double Temperature = 0.35,
+    int MinInterestRails = 6,
+    IReadOnlySet<string>? PinnedKeys = null);

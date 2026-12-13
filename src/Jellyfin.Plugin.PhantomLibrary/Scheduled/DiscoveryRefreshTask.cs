@@ -430,7 +430,7 @@ public sealed class DiscoveryRefreshTask : IScheduledTask
             Overview: hit.Overview,
             PosterUrl: TmdbHitMapper.BuildImageUrl(hit.PosterPath),
             BackdropUrl: TmdbHitMapper.BuildImageUrl(hit.BackdropPath),
-            Genres: null,
+            Genres: TmdbHitMapper.GenresOf(hit, type),
             OfficialRating: null,
             CommunityRating: hit.VoteAverage,
             OriginalTitle: hit.OriginalTitle,
