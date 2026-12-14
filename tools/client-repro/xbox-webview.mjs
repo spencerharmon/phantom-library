@@ -103,6 +103,8 @@ if (scenarioFile) {
     await sleep(3000);
 }
 console.log('xbox calls', JSON.stringify(await ev('window.__xbox && window.__xbox.calls')));
+// 'reload' here means the page reloaded during the scenario (e.g. the resume-after-quit path).
+console.log('navigation', JSON.stringify(await ev(`({ type: (performance.getEntriesByType('navigation')[0] || {}).type, hash: location.hash })`)));
 console.log('page exceptions', JSON.stringify(exceptions.slice(0, 10)));
 console.log('client error reports', JSON.stringify(clientErrors.slice(0, 10)));
 if (outDir) {

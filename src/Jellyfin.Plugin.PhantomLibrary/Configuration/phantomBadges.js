@@ -861,6 +861,8 @@
     var last = 0;
     var dropped = 0;
     window.addEventListener('keydown', function (e) {
+        // Input means the user is here: clear a hidden state no visible event reported.
+        if (hiddenAt && document.visibilityState !== 'hidden') onVisible();
         if (!NAV_KEYS.test(e.key || '') || playing()) return;
         var now = Date.now();
         // e.repeat is unreliable for synthetic gamepad keys: rate-limit any burst.
@@ -910,8 +912,8 @@
         }
     }
     function onHidden() {
-        if (hiddenAt || playing()) return;
-        hiddenAt = Date.now();
+        if (playing()) return;
+        if (!hiddenAt) hiddenAt = Date.now();
         unloadImages();
     }
     function onVisible() {
@@ -934,9 +936,11 @@
 
     window.__phantomXbox = {
         dropped: function () { return dropped; },
+        state: function () { return { hiddenAt: hiddenAt, playing: playing(), interval: navInterval() }; },
         unloadImages: unloadImages,
         restoreImages: restoreImages,
         simulateHidden: onHidden,
-        simulateVisible: function (awayMs) { if (hiddenAt) { hiddenAt = Date.now() - (awayMs || 0); } onVisible(); }
+        simulateVisible: function (awayMs) { if (hiddenAt) { hiddenAt = Date.now() - (awayMs || 0); } onVisible(); },
+        reloadForTest: function () { return RELOAD_AFTER_MS; }
     };
 })();
