@@ -22,7 +22,8 @@
  * enforces):
  *   - polls ONLY while the player is open (#/video route or a
  *     <video class="htmlvideoplayer"> element present), the page is visible,
- *     and the panel is not collapsed;
+ *     the user turned it on (OSD "Stream stats" button or the "i" key; OFF by
+ *     default, remembered per browser), and the panel is not collapsed;
  *   - every pollIntervalMs from the server, clamped to 2000–5000 ms, with at
  *     most one request in flight and stale responses discarded;
  *   - stops immediately when the player closes, the page is backgrounded
@@ -48,6 +49,8 @@
     var ROOT_ID = 'phantom-player-stats';
     var CSS_ID = 'phantom-player-stats-css';
     var PREF_KEY = 'phantomPlayerStats.collapsed';
+    var ENABLED_KEY = 'phantomPlayerStats.enabled';   // overlay is OFF until the user turns it on
+    var OSD_BTN_CLASS = 'btnPhantomStats';
     var MIN_POLL_MS = 2000;
     var MAX_POLL_MS = 5000;
     var DEFAULT_POLL_MS = 3000;
@@ -81,6 +84,7 @@
         notPlayingCount: 0,
         stoppedByServer: false,
         collapsed: readCollapsedPref(),
+        enabled: readEnabledPref(),
         root: null,
         fields: null,
         lastResponse: null,
@@ -99,6 +103,48 @@
             return window.connectionManager.currentApiClient();
         }
         return null;
+    }
+
+    function readEnabledPref() {
+        try { return window.localStorage && window.localStorage.getItem(ENABLED_KEY) === '1'; } catch (e) { return false; }
+    }
+
+    function setEnabled(v) {
+        st.enabled = !!v;
+        try { if (window.localStorage) window.localStorage.setItem(ENABLED_KEY, st.enabled ? '1' : '0'); } catch (e) { /* private mode */ }
+        if (!st.enabled) { stopPolling(); hideOverlay(); }
+        else { st.probed = false; }
+        updateOsdButton();
+        reconcile();
+    }
+
+    /* "Stream stats" button in the player's OSD button row (next to Settings): the only
+       way the overlay appears. Also toggled with the "i" key while the player is open. */
+    function updateOsdButton() {
+        var btns = document.querySelectorAll('.' + OSD_BTN_CLASS);
+        for (var i = 0; i < btns.length; i++) {
+            btns[i].setAttribute('aria-pressed', st.enabled ? 'true' : 'false');
+            btns[i].style.opacity = st.enabled ? '1' : '.6';
+        }
+    }
+
+    function ensureOsdButton() {
+        var anchor = document.querySelector('.videoOsdBottom .btnVideoOsdSettings, .videoOsdBottom .btnSubtitles, .videoOsdBottom .btnFullscreen');
+        if (!anchor || !anchor.parentNode || anchor.parentNode.querySelector('.' + OSD_BTN_CLASS)) return;
+        var b = document.createElement('button');
+        b.setAttribute('is', 'paper-icon-button-light');
+        b.type = 'button';
+        b.className = 'autoSize paper-icon-button-light ' + OSD_BTN_CLASS;
+        b.title = 'Stream stats';
+        b.setAttribute('aria-label', 'Stream stats');
+        var icon = document.createElement('span');
+        icon.className = 'xlargePaperIconButton material-icons';
+        icon.setAttribute('aria-hidden', 'true');
+        icon.textContent = 'insights';
+        b.appendChild(icon);
+        b.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); setEnabled(!st.enabled); });
+        anchor.parentNode.insertBefore(b, anchor);
+        updateOsdButton();
     }
 
     function readCollapsedPref() {
@@ -262,6 +308,7 @@
     }
 
     function showOverlay() {
+        if (!st.enabled) { hideOverlay(); return; }
         ensureOverlay();
         applyLayout();
         st.root.style.display = '';
@@ -309,7 +356,7 @@
     /* ---------- polling ---------- */
 
     function shouldPoll() {
-        return st.open && !pageHidden() && !st.collapsed && !st.stoppedByServer;
+        return st.enabled && st.open && !pageHidden() && !st.collapsed && !st.stoppedByServer;
     }
 
     function clampInterval(ms) {
@@ -483,6 +530,7 @@
             return;
         }
         stopPolling();
+        if (!st.enabled) { hideOverlay(); return; }
         if (!(st.collapsed && st.open) || pageHidden()) return;
         if (st.lastResponse && st.lastResponse.playing && st.lastResponse.isPhantom) {
             showOverlay();
@@ -504,7 +552,7 @@
             stopPolling();
             hideOverlay();
         }
-        if (st.open) hookVideo();
+        if (st.open) { hookVideo(); ensureOsdButton(); }
         if (st.root) applyLayout();
         reconcile();
     }
@@ -523,6 +571,12 @@
         window.addEventListener('popstate', sync);
         window.addEventListener('resize', function () { if (st.root) applyLayout(); });
         document.addEventListener('visibilitychange', sync);
+        document.addEventListener('keydown', function (e) {
+            if (!st.open || e.ctrlKey || e.metaKey || e.altKey || (e.key !== 'i' && e.key !== 'I')) return;
+            var t = e.target && e.target.tagName;
+            if (t === 'INPUT' || t === 'TEXTAREA') return;
+            setEnabled(!st.enabled);
+        });
         if (typeof window.MutationObserver === 'function') {
             new window.MutationObserver(scheduleSync).observe(document.body, { childList: true, subtree: true });
         }
@@ -538,13 +592,15 @@
                 polling: st.polling,
                 inflight: st.inflight,
                 collapsed: st.collapsed,
+                enabled: st.enabled,
                 stoppedByServer: st.stoppedByServer,
                 requests: st.requests,
                 visible: !!(st.root && st.root.style.display !== 'none'),
                 timerArmed: st.timer !== null
             };
         },
-        setCollapsed: setCollapsed
+        setCollapsed: setCollapsed,
+        setEnabled: setEnabled
     };
 
     if (document.readyState === 'loading') {

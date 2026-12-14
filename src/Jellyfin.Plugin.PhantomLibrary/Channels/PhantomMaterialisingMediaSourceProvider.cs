@@ -35,6 +35,7 @@ public sealed class PhantomMaterialisingMediaSourceProvider : IMediaSourceProvid
     private readonly PhantomDb _db;
     private readonly IMaterialiser _materialiser;
     private readonly IMediaEncoder? _mediaEncoder;
+    private MediaBrowser.Controller.Library.ILibraryManager? _library;
     private readonly Func<PluginConfiguration> _configProvider;
     private readonly ILogger<PhantomMaterialisingMediaSourceProvider> _logger;
 
@@ -42,9 +43,18 @@ public sealed class PhantomMaterialisingMediaSourceProvider : IMediaSourceProvid
         PhantomDb db,
         IMaterialiser materialiser,
         IMediaEncoder mediaEncoder,
-        ILogger<PhantomMaterialisingMediaSourceProvider> logger)
+        ILogger<PhantomMaterialisingMediaSourceProvider> logger,
+        MediaBrowser.Controller.Library.ILibraryManager library)
         : this(db, materialiser, mediaEncoder, logger, () => Plugin.Instance?.Configuration ?? new PluginConfiguration())
     {
+        _library = library;
+    }
+
+    /// <summary>Test seam: the library used to resolve an opened item's own id.</summary>
+    internal MediaBrowser.Controller.Library.ILibraryManager? Library
+    {
+        get => _library;
+        set => _library = value;
     }
 
     internal PhantomMaterialisingMediaSourceProvider(
@@ -353,6 +363,7 @@ public sealed class PhantomMaterialisingMediaSourceProvider : IMediaSourceProvid
         }
 
         var source = await FuseMediaSourceAsync(path, parsed.Encode(), cancellationToken).ConfigureAwait(false);
+        UseItemIdAsSourceId(source, parsed);
         await ApplyStreamSelectionAsync(source, existing, cancellationToken).ConfigureAwait(false);
         return new PhantomOpenedLiveStream(source);
     }
@@ -770,6 +781,39 @@ public sealed class PhantomMaterialisingMediaSourceProvider : IMediaSourceProvid
 
         var encoded = token[TokenPrefix.Length..];
         return ChannelItemId.Parse(encoded);
+    }
+
+    /// <summary>
+    /// Clients that direct-play request <c>/Videos/{item}/stream?MediaSourceId=X</c> WITHOUT the
+    /// LiveStreamId (Jellyfin for Android does). Jellyfin then looks X up among the item's
+    /// current sources — and once materialised the item's only source is its own file source,
+    /// whose id is the item id. Reporting the path-hash id here made that lookup miss
+    /// (ArgumentNullException 'mediaSource') on every cold first play. Using the item id
+    /// resolves both ways: with a LiveStreamId Jellyfin uses the live stream, without one it
+    /// finds the materialised file source.
+    /// </summary>
+    private void UseItemIdAsSourceId(MediaSourceInfo source, ChannelItemId parsed)
+    {
+        if (_library is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var (name, type) = parsed.Kind == ChannelItemId.KindEpisode
+                ? (ChannelIds.ShowsName, typeof(MediaBrowser.Controller.Entities.TV.Episode))
+                : (ChannelIds.MoviesName, typeof(MediaBrowser.Controller.Entities.Movies.Movie));
+            var itemId = _library.GetNewItemId(parsed.Encode() + name + "16", type);
+            if (_library.GetItemById(itemId) is not null)
+            {
+                source.Id = itemId.ToString("N", CultureInfo.InvariantCulture);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not resolve item id for opened source {Id}", parsed.Encode());
+        }
     }
 
     private Task<MediaSourceInfo> FuseMediaSourceAsync(string path, string logicalId, CancellationToken cancellationToken)

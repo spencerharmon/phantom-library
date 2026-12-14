@@ -54,6 +54,31 @@ public class PhantomMaterialisingMediaSourceProviderTests : IDisposable
         Assert.Equal(1, opened.MediaSource.DefaultAudioStreamIndex);
     }
 
+    [Theory]
+    [InlineData("phantom:movie_9903", 9903, "movie", -1, -1, "Phantom Movies", typeof(MediaBrowser.Controller.Entities.Movies.Movie))]
+    [InlineData("phantom:episode_9904_s01e02", 9904, "episode", 1, 2, "Phantom Shows", typeof(MediaBrowser.Controller.Entities.TV.Episode))]
+    public async Task OpenMediaSource_ReportsTheItemIdAsSourceId_SoStreamWithoutLiveStreamIdResolves(
+        string token, int tmdb, string type, int season, int episode, string channelName, Type itemType)
+    {
+        // Android direct-play requests /Videos/{item}/stream?MediaSourceId=X with no LiveStreamId;
+        // after materialise the item's only source has the item id, so X must be the item id.
+        var path = Path.Combine(_root, type + "-id.mkv");
+        await File.WriteAllTextAsync(path, "x", CancellationToken.None);
+        await _db.InsertMaterialisedStateAsync(tmdb, type, season, episode, "/stub", path, CancellationToken.None);
+        var provider = CreateProvider();
+        var itemId = Guid.NewGuid();
+        var library = new Mock<MediaBrowser.Controller.Library.ILibraryManager>();
+        var key = token.Substring("phantom:".Length) + channelName + "16";
+        library.Setup(l => l.GetNewItemId(key, itemType)).Returns(itemId);
+        library.Setup(l => l.GetItemById(itemId)).Returns(new MediaBrowser.Controller.Entities.Movies.Movie { Id = itemId });
+        provider.Library = library.Object;
+
+        var opened = await provider.OpenMediaSource(token, new(), CancellationToken.None);
+
+        Assert.Equal(itemId.ToString("N"), opened.MediaSource.Id);
+        Assert.Contains("phantom-open:", opened.MediaSource.LiveStreamId, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task OpenMediaSource_EpisodeMaterialised_ProbesAudioStreams()
     {

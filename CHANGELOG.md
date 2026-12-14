@@ -24,6 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   full-page shelf, each with Pin to Home (`GET /Plugins/PhantomLibrary/Shelves/Catalog`).
 
 ### Fixed
+- Cold first play failed on Jellyfin for Android (`ArgumentNullException: mediaSource`
+  on every `/Videos/{id}/stream`): the native-open source reported a path-hash id, but
+  Android requests the stream with only `MediaSourceId` (no LiveStreamId) and, once
+  materialised, the item's only source carries the item id. The opened source now
+  reports the item id (movies and episodes), which resolves with or without a
+  LiveStreamId. Reproduced and verified on dev.
+- Player stats overlay is hidden by default. Turn it on with the new "Stream stats"
+  button in the player's OSD button row (or the `i` key); the choice is remembered per
+  device and no stats are polled while it is off.
 - TV genre shelves were nearly empty: catalogue writes from TMDB list hits
   (discovery hits, favourite recommendations, search import, channel refresh)
   dropped TMDB's genre ids, so only 26 of ~39k series had genres. New titles now

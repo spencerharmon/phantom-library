@@ -95,7 +95,8 @@ function makeDom({ hash = '#/home.html', width = 1440, coarse = false, storage =
     win.document = doc;
     win.location = { hash, href: 'http://127.0.0.1:18096/web/index.html' + hash };
     win.innerWidth = width;
-    const store = { ...storage };
+    // Most scenarios exercise an overlay the user has switched on; default-off is tested explicitly.
+    const store = { 'phantomPlayerStats.enabled': '1', ...storage };
     win.localStorage = {
         getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
         setItem: (k, v) => { store[k] = String(v); },
@@ -293,6 +294,24 @@ async function offline() {
         eq(h.calls.length, 0, 'requests while player closed');
         eq(h.api.state().polling, false, 'polling');
         eq(h.root(), null, 'overlay element');
+    });
+
+    await test('default OFF: player open → zero requests, no overlay; enabling starts polling', async () => {
+        const clock = virtualClock();
+        const h = boot({ responder: () => movieOk(), clock, dom: makeDom({ storage: { 'phantomPlayerStats.enabled': null } }) });
+        h.openPlayer();
+        await clock.advance(30000);
+        eq(h.calls.length, 0, 'no requests while disabled');
+        eq(h.api.state().enabled, false, 'disabled by default');
+        assert(h.root() === null || h.root().style.display === 'none', 'overlay hidden');
+        h.api.setEnabled(true);
+        await clock.advance(0);
+        eq(h.calls.length, 1, 'enabling polls immediately');
+        eq(h.root().style.display, '', 'overlay visible once enabled');
+        h.api.setEnabled(false);
+        await clock.advance(30000);
+        eq(h.calls.length, 1, 'disabling stops polling');
+        eq(h.root().style.display, 'none', 'overlay hidden again');
     });
 
     await test('movie: player open → polls /PlayerStats/Current and renders source + stream', async () => {
