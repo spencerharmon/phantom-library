@@ -33,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   full-page shelf, each with Pin to Home (`GET /Plugins/PhantomLibrary/Shelves/Catalog`).
 
 ### Fixed
+- Xbox: holding the D-pad / thumbstick made the screen glitch (image decode churn beyond the
+  WebView's graphics memory). Repeated navigation keys are rate-limited to one step per 150 ms
+  (per-device `localStorage['phantomXbox.navIntervalMs']`; never while a video plays), shelf
+  posters use TMDB w185 on Xbox, and when the app is backgrounded every card image is unloaded;
+  returning after 30 s reloads the page so the WebView rebuilds its graphics state.
 - OTLP metrics: `OTEL_EXPORTER_OTLP_PROTOCOL` was ignored (the saved-config default "grpc" always
   won), so an env-configured color sent gRPC to Mimir's HTTP `/otlp/v1/metrics` and exported
   nothing. When the endpoint comes from the environment, the protocol now does too.

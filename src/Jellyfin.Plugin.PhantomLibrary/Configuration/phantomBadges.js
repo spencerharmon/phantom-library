@@ -826,3 +826,117 @@
 
     window.__phantomClientErrors = { report: report };
 })();
+
+/* Xbox (jellyfin-uwp WebView / Xbox browser) stability.
+ * 1. Navigation rate limit: holding the D-pad / thumbstick floods key repeats; each step makes
+ *    the WebView decode and release card images faster than its small graphics memory copes,
+ *    and the screen starts glitching. Repeated navigation keys closer than NAV_INTERVAL_MS
+ *    (default 150, per device: localStorage 'phantomXbox.navIntervalMs') are dropped; single
+ *    presses always pass, and nothing is limited while a video is playing.
+ * 2. Release graphics memory when the app is backgrounded (quit to Home / suspend): every
+ *    card image is unloaded, and when the app comes back after RELOAD_AFTER_MS the page is
+ *    reloaded so the WebView rebuilds its graphics state from scratch. */
+(function () {
+    'use strict';
+    var ua = navigator.userAgent || '';
+    var isXbox = /xbox/i.test(ua) || typeof window.UwpNativeVideoPlayer === 'function'
+        || typeof window.UwpXboxHdmiSetupPlugin === 'function';
+    if (!isXbox || window.__phantomXboxStability) return;
+    window.__phantomXboxStability = true;
+
+    var NAV_KEYS = /^(Arrow(Up|Down|Left|Right)|PageUp|PageDown|Gamepad(DPad|LeftThumbstick|RightThumbstick)(Up|Down|Left|Right))$/;
+    var RELOAD_AFTER_MS = 30000;
+    function navInterval() {
+        try {
+            var v = parseInt(window.localStorage.getItem('phantomXbox.navIntervalMs'), 10);
+            if (v >= 0 && v <= 2000) return v;
+        } catch (e) { /* default */ }
+        return 150;
+    }
+    function playing() {
+        var v = document.querySelector('video');
+        return !!(v && !v.paused) || /^#!?\/video/i.test(window.location.hash || '');
+    }
+
+    var last = 0;
+    var dropped = 0;
+    window.addEventListener('keydown', function (e) {
+        if (!NAV_KEYS.test(e.key || '') || playing()) return;
+        var now = Date.now();
+        // e.repeat is unreliable for synthetic gamepad keys: rate-limit any burst.
+        if (now - last < navInterval()) {
+            dropped++;
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            return;
+        }
+        last = now;
+    }, true);
+
+    var wheelLast = 0;
+    window.addEventListener('wheel', function (e) {
+        if (playing()) return;
+        var now = Date.now();
+        if (now - wheelLast < 40) { e.preventDefault(); e.stopImmediatePropagation(); return; }
+        wheelLast = now;
+    }, { capture: true, passive: false });
+
+    var hiddenAt = 0;
+    function unloadImages() {
+        var els = document.querySelectorAll('[style*="background-image"]');
+        for (var i = 0; i < els.length; i++) {
+            if (els[i].closest && els[i].closest('.videoPlayerContainer')) continue;
+            if (!els[i].hasAttribute('data-phantom-bg')) {
+                els[i].setAttribute('data-phantom-bg', els[i].style.backgroundImage);
+            }
+            els[i].style.backgroundImage = 'none';
+        }
+        var imgs = document.querySelectorAll('img[src]');
+        for (var j = 0; j < imgs.length; j++) {
+            imgs[j].setAttribute('data-phantom-src', imgs[j].getAttribute('src'));
+            imgs[j].removeAttribute('src');
+        }
+    }
+    function restoreImages() {
+        var els = document.querySelectorAll('[data-phantom-bg]');
+        for (var i = 0; i < els.length; i++) {
+            els[i].style.backgroundImage = els[i].getAttribute('data-phantom-bg');
+            els[i].removeAttribute('data-phantom-bg');
+        }
+        var imgs = document.querySelectorAll('img[data-phantom-src]');
+        for (var j = 0; j < imgs.length; j++) {
+            imgs[j].setAttribute('src', imgs[j].getAttribute('data-phantom-src'));
+            imgs[j].removeAttribute('data-phantom-src');
+        }
+    }
+    function onHidden() {
+        if (hiddenAt || playing()) return;
+        hiddenAt = Date.now();
+        unloadImages();
+    }
+    function onVisible() {
+        if (!hiddenAt) return;
+        var away = Date.now() - hiddenAt;
+        hiddenAt = 0;
+        if (away >= RELOAD_AFTER_MS) {
+            window.location.reload();
+            return;
+        }
+        restoreImages();
+    }
+    document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'hidden') onHidden(); else onVisible();
+    });
+    window.addEventListener('pagehide', onHidden);
+    document.addEventListener('freeze', onHidden);
+    document.addEventListener('resume', onVisible);
+    window.addEventListener('pageshow', function (e) { if (e.persisted) onVisible(); });
+
+    window.__phantomXbox = {
+        dropped: function () { return dropped; },
+        unloadImages: unloadImages,
+        restoreImages: restoreImages,
+        simulateHidden: onHidden,
+        simulateVisible: function (awayMs) { if (hiddenAt) { hiddenAt = Date.now() - (awayMs || 0); } onVisible(); }
+    };
+})();

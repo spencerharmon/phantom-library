@@ -210,8 +210,10 @@
     }
 
     /* Cards are ~140-180px wide: TMDB w342 is plenty and ~half the decoded size of w500. */
+    /* On Xbox (small graphics memory) w185: ~1/3 the decoded size of w342, sharp enough at TV distance. */
     function cardImageUrl(url) {
-        return String(url).replace(/(\/\/image\.tmdb\.org\/t\/p\/)w500\//, '$1w342/');
+        var size = isLeanClient() ? 'w185' : 'w342';
+        return String(url).replace(/(\/\/image\.tmdb\.org\/t\/p\/)w(500|342)\//, '$1' + size + '/');
     }
 
     /* Poster loader. Hundreds of full-size posters decoded at once exceed the
