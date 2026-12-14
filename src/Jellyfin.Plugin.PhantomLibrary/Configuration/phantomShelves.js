@@ -90,11 +90,39 @@
     var payloadCacheAt = 0;
     var inFlight = null;
 
-    function fetchShelves() {
-        var now = Date.now();
-        if (payloadCache && (now - payloadCacheAt) < CACHE_TTL_MS) {
-            return Promise.resolve(payloadCache);
-        }
+    /* Last Home payload persisted per user, so a fresh app/page load draws the shelves at once
+     * (stale-while-revalidate): the stored copy renders immediately, a background fetch
+     * refreshes it, and the fresh rows replace it when they differ and the user is still at
+     * the top of Home. */
+    var STORE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+    function storeKey() {
+        var api = getApiClient();
+        var uid = api && api.getCurrentUserId && api.getCurrentUserId();
+        return uid ? 'phantomShelves.payload:' + uid : null;
+    }
+    function readStored() {
+        try {
+            var k = storeKey();
+            var raw = k && window.localStorage.getItem(k);
+            if (!raw) { return null; }
+            var v = JSON.parse(raw);
+            return v && v.data && Date.now() - v.at < STORE_MAX_AGE_MS ? v.data : null;
+        } catch (e) { return null; }
+    }
+    function writeStored(data) {
+        try {
+            var k = storeKey();
+            if (k) { window.localStorage.setItem(k, JSON.stringify({ at: Date.now(), data: data })); }
+        } catch (e) { /* quota / private mode: in-memory cache still works */ }
+    }
+    function clearStored() {
+        try { var k = storeKey(); if (k) { window.localStorage.removeItem(k); } } catch (e) {}
+    }
+    function rowKeys(payload) {
+        return ((payload && payload.Rows) || []).map(function (r) { return r.Key + ':' + (r.Items || []).length; }).join('|');
+    }
+
+    function fetchFresh() {
         if (inFlight) { return inFlight; }
         var api = getApiClient();
         if (!api) { return Promise.reject(new Error('no ApiClient')); }
@@ -103,12 +131,36 @@
             payloadCache = result;
             payloadCacheAt = Date.now();
             inFlight = null;
+            writeStored(result);
             return result;
         }, function (err) {
             inFlight = null;
             throw err;
         });
         return inFlight;
+    }
+
+    function fetchShelves() {
+        var now = Date.now();
+        if (payloadCache && (now - payloadCacheAt) < CACHE_TTL_MS) {
+            return Promise.resolve(payloadCache);
+        }
+        var stored = payloadCache ? null : readStored();
+        if (stored) {
+            payloadCache = stored;
+            payloadCacheAt = 0;                      // stale: revalidate below
+            fetchFresh().then(function (fresh) {
+                if (rowKeys(fresh) === rowKeys(stored)) { return; }
+                var live = homeContainer();
+                var sentinel = live && live.querySelector('#' + SENTINEL_ID);
+                if (sentinel && scrollingElement().scrollTop < 100 && !currentFullKey() && !currentBrowseKind()) {
+                    sentinel.parentNode.removeChild(sentinel);
+                    render(live, fresh);
+                }
+            }, function (err) { warn('shelves revalidate failed', err); });
+            return Promise.resolve(stored);
+        }
+        return fetchFresh();
     }
 
     function ensureStyles() {
@@ -558,6 +610,7 @@
             // Home re-fetches with the new pins: drop the cached payload and any shelves
             // already rendered into (possibly hidden, reused) Home page instances.
             payloadCache = null;
+            clearStored();
             var stale = document.querySelectorAll('#' + SENTINEL_ID);
             for (var i = 0; i < stale.length; i++) { stale[i].parentNode.removeChild(stale[i]); }
             return pinsCache;

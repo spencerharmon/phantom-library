@@ -254,15 +254,81 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
         // the claim is absent rather than an error.
         _ = TryGetCurrentUserId(out var userId);
 
+        // Building Home takes seconds (every shelf for both channels + the taste profile), so it
+        // is cached per user and served stale-while-revalidate: fresh (< HomeFreshFor) is
+        // returned as is; older (< HomeServeStaleFor) is returned immediately while one
+        // background rebuild runs; anything older (or a cold cache) waits for a build.
+        var key = userId.ToString("N", CultureInfo.InvariantCulture);
+        var now = DateTimeOffset.UtcNow;
+        if (HomeCache.TryGetValue(key, out var cached) && now - cached.BuiltAt < HomeServeStaleFor)
+        {
+            if (now - cached.BuiltAt >= HomeFreshFor)
+            {
+                _ = RebuildHomeAsync(key, userId);
+            }
+
+            return Ok(cached.Response);
+        }
+
+        return Ok(await RebuildHomeAsync(key, userId).WaitAsync(ct).ConfigureAwait(false));
+    }
+
+    private static readonly TimeSpan HomeFreshFor = TimeSpan.FromMinutes(3);
+    private static readonly TimeSpan HomeServeStaleFor = TimeSpan.FromMinutes(30);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (ShelvesResponse Response, DateTimeOffset BuiltAt)> HomeCache = new(StringComparer.Ordinal);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<ShelvesResponse>> HomeBuilds = new(StringComparer.Ordinal);
+
+    /// <summary>Drops a user's cached Home (after a pin change).</summary>
+    internal static void InvalidateHome(Guid userId) => HomeCache.TryRemove(userId.ToString("N", CultureInfo.InvariantCulture), out _);
+
+    /// <summary>Single-flight Home build per user; the result replaces the cache entry.</summary>
+    private Task<ShelvesResponse> RebuildHomeAsync(string key, Guid userId)
+    {
+        return HomeBuilds.GetOrAdd(key, buildKey => Task.Run(async () =>
+        {
+            try
+            {
+                var response = await BuildHomeAsync(userId, CancellationToken.None).ConfigureAwait(false);
+                if (HomeCache.Count > 1000)
+                {
+                    HomeCache.Clear();
+                }
+
+                HomeCache[key] = (response, DateTimeOffset.UtcNow);
+                return response;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Home shelves build failed for user {UserId}", key);
+                throw;
+            }
+            finally
+            {
+                HomeBuilds.TryRemove(buildKey, out var unused);
+            }
+        }));
+    }
+
+    private async Task<ShelvesResponse> BuildHomeAsync(Guid userId, CancellationToken ct)
+    {
         var config = Plugin.Instance?.Configuration ?? new Configuration.PluginConfiguration();
         var collections = CollectionsFor(config);
         var rowSize = Math.Max(1, config.CuratedRowSize);
-        var movieRows = _movies is not null
-            ? await _movies.BuildShelfRowsAsync(userId, rowSize, includeUnavailable: false, collections, ct).ConfigureAwait(false)
-            : (IReadOnlyList<CuratedRow>)Array.Empty<CuratedRow>();
-        var showRows = _shows is not null
-            ? await _shows.BuildShelfRowsAsync(userId, rowSize, includeUnavailable: false, collections, ct).ConfigureAwait(false)
-            : (IReadOnlyList<CuratedRow>)Array.Empty<CuratedRow>();
+
+        // Movies, TV and the taste profile are independent: build them concurrently.
+        var movieTask = _movies is not null
+            ? _movies.BuildShelfRowsAsync(userId, rowSize, includeUnavailable: false, collections, ct)
+            : Task.FromResult((IReadOnlyList<CuratedRow>)Array.Empty<CuratedRow>());
+        var showTask = _shows is not null
+            ? _shows.BuildShelfRowsAsync(userId, rowSize, includeUnavailable: false, collections, ct)
+            : Task.FromResult((IReadOnlyList<CuratedRow>)Array.Empty<CuratedRow>());
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        long moviesMs = 0, showsMs = 0, profileMs = 0;
+        movieTask = movieTask.ContinueWith(t => { moviesMs = sw.ElapsedMilliseconds; return t; }, TaskScheduler.Default).Unwrap();
+        showTask = showTask.ContinueWith(t => { showsMs = sw.ElapsedMilliseconds; return t; }, TaskScheduler.Default).Unwrap();
+        var profileTask = Task.Run(() => { var p = BuildTasteProfile(userId, collections, ct); profileMs = sw.ElapsedMilliseconds; return p; }, ct);
+        var movieRows = await movieTask.ConfigureAwait(false);
+        var showRows = await showTask.ConfigureAwait(false);
 
         // home-shelves-split-tv-movie: do NOT merge the two channels' rows. Each
         // (category, media-type) pairing becomes its own rail so a category like
@@ -305,7 +371,7 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
         // affinity × movie/TV share), bounded by config. Cold-start users get a
         // sensible default subset from the same selector.
         var maxRails = Math.Max(1, config.CuratedHomeMaxRails);
-        var profile = BuildTasteProfile(userId, collections, ct);
+        var profile = await profileTask.ConfigureAwait(false);
         var pins = await _pins.GetAsync(userId, ct).ConfigureAwait(false);
         var selected = HomeRailSelector.Select(
             rails,
@@ -330,7 +396,15 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
             })
             .ToList();
 
-        return Ok(new ShelvesResponse { Rows = ordered });
+        _logger.LogInformation(
+            "Home shelves built for {UserId} in {TotalMs} ms (movies {MoviesMs} ms, tv {ShowsMs} ms, taste profile {ProfileMs} ms, {Rows} rows)",
+            userId.ToString("N", CultureInfo.InvariantCulture),
+            sw.ElapsedMilliseconds,
+            moviesMs,
+            showsMs,
+            profileMs,
+            ordered.Count);
+        return new ShelvesResponse { Rows = ordered };
     }
 
     /// <summary>
@@ -521,7 +595,9 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
             return BadRequest();
         }
 
-        return Ok(new ShelfPins { Keys = await _pins.SetAsync(userId, key, pinned, ct).ConfigureAwait(false) });
+        var keys = await _pins.SetAsync(userId, key, pinned, ct).ConfigureAwait(false);
+        InvalidateHome(userId);
+        return Ok(new ShelfPins { Keys = keys });
     }
 
     /// <summary>Admin: pins or unpins a shelf on another user's Home.</summary>
@@ -547,7 +623,9 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
             return NotFound();
         }
 
-        return Ok(new ShelfPins { Keys = await _pins.SetAsync(userId, key, pinned, ct).ConfigureAwait(false) });
+        var keys = await _pins.SetAsync(userId, key, pinned, ct).ConfigureAwait(false);
+        InvalidateHome(userId);
+        return Ok(new ShelfPins { Keys = keys });
     }
 
     private static readonly TimeSpan CatalogCacheTtl = TimeSpan.FromMinutes(10);

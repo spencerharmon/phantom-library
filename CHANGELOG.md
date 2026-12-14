@@ -33,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   full-page shelf, each with Pin to Home (`GET /Plugins/PhantomLibrary/Shelves/Catalog`).
 
 ### Fixed
+- Home loaded slowly: `/Plugins/PhantomLibrary/Shelves` rebuilt every shelf for both channels
+  plus the taste profile on every request (~7 s), and the shelves waited for it. Now: movies,
+  TV and the taste profile build concurrently; the result is cached per user and served
+  stale-while-revalidate (fresh 3 min, served while rebuilding up to 30 min; pin changes
+  invalidate); the browser keeps the last payload per user and draws it immediately on the
+  next load, refreshing in the background. Build timings are logged ("Home shelves built").
 - Xbox: holding the D-pad / thumbstick made the screen glitch (image decode churn beyond the
   WebView's graphics memory). Repeated navigation keys are rate-limited to one step per 150 ms
   (per-device `localStorage['phantomXbox.navIntervalMs']`; never while a video plays), shelf
