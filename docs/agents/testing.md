@@ -812,3 +812,9 @@ bash /tmp/jf-rig/bin/rig-down.sh   # stops rig-jellyfin / rig-tmdb-mock / rig-ob
 
 Both rigs are disposable. Rebuild from prod whenever you suspect
 drift from production state.
+
+## Client-specific reproduction (Android, Xbox)
+
+jellyfin-web rigs do not cover native clients. See `docs/agents/client-repro.md` for the Android
+direct-play replay (`tools/client-repro/android-direct-play.sh`) and the Xbox WebView simulation
+(`tools/client-repro/xbox-webview.mjs`).

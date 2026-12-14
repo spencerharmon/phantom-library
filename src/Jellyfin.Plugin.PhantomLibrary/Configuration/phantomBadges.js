@@ -738,3 +738,91 @@
     s.defer = true;
     (document.head || document.body || document.documentElement).appendChild(s);
 })();
+
+/* Client error reporting: JS errors, unhandled promise rejections and <video> media errors are
+ * posted to POST /Plugins/PhantomLibrary/ClientErrors (counted as phantom_client_errors_total and
+ * logged as "ClientError client_report" for automated investigation). Runs in every client that
+ * loads jellyfin-web (browsers, the Xbox UWP WebView). Native players (Jellyfin for Android's
+ * ExoPlayer) are covered server-side by PlaybackErrorObserver instead. Deduplicated (same error at
+ * most once a minute) and capped per page load; never throws into the page. */
+(function () {
+    'use strict';
+    if (window.__phantomClientErrorsLoaded) return;
+    window.__phantomClientErrorsLoaded = true;
+
+    var MAX_PER_PAGE = 25;
+    var DEDUPE_MS = 60000;
+    var sent = 0;
+    var recent = {};
+    var IGNORE = /ResizeObserver loop|^Script error\.?$|AbortError|The play\(\) request was interrupted/i;
+
+    function apiClient() {
+        if (window.ApiClient) return window.ApiClient;
+        try { return window.connectionManager && window.connectionManager.currentApiClient(); } catch (e) { return null; }
+    }
+
+    function param(str, name) {
+        var m = new RegExp('[?&]' + name + '=([^&#]+)', 'i').exec(str || '');
+        return m ? decodeURIComponent(m[1]) : null;
+    }
+
+    function currentVideoSrc() {
+        var v = document.querySelector('video.htmlvideoplayer') || document.querySelector('video');
+        return v ? (v.currentSrc || v.src || '') : '';
+    }
+
+    function report(kind, message, stack, extra) {
+        try {
+            message = String(message || '').slice(0, 1000);
+            if (!message || IGNORE.test(message)) return;
+            var key = kind + '|' + message;
+            var now = Date.now();
+            if (recent[key] && now - recent[key] < DEDUPE_MS) return;
+            recent[key] = now;
+            if (sent >= MAX_PER_PAGE) return;
+            var api = apiClient();
+            if (!api || !api.ajax || !api.getUrl) return;
+            sent++;
+            var src = currentVideoSrc();
+            var body = {
+                Kind: kind,
+                Message: message,
+                Stack: stack ? String(stack).slice(0, 4000) : null,
+                Url: String(window.location.hash || window.location.pathname).slice(0, 300),
+                ItemId: param(window.location.hash, 'id') || (/\/(?:Videos|Audio)\/([0-9a-f-]{32,36})\//i.exec(src) || [])[1] || null,
+                MediaSourceId: param(src, 'MediaSourceId'),
+                MediaErrorCode: extra && extra.code ? extra.code : null,
+                UserAgent: String(navigator.userAgent || '').slice(0, 300)
+            };
+            api.ajax({
+                type: 'POST',
+                url: api.getUrl('Plugins/PhantomLibrary/ClientErrors'),
+                data: JSON.stringify(body),
+                contentType: 'application/json'
+            }).catch(function () { /* reporting must never cascade */ });
+        } catch (e) { /* never throw from the reporter */ }
+    }
+
+    window.addEventListener('error', function (e) {
+        var t = e && e.target;
+        if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO' || t.tagName === 'SOURCE')) {
+            var el = t.tagName === 'SOURCE' ? t.parentNode : t;
+            var err = el && el.error;
+            report('media_error', 'media element error' + (err ? ' code ' + err.code + (err.message ? ': ' + err.message : '') : ''),
+                (el && (el.currentSrc || el.src) || '').replace(/([?&](?:api_key|ApiKey)=)[^&]*/gi, '$1REDACTED').slice(0, 500),
+                { code: err ? err.code : null });
+            return;
+        }
+        if (e && e.message) {
+            report('js_error', e.message, (e.error && e.error.stack) || ((e.filename || '') + ':' + (e.lineno || 0) + ':' + (e.colno || 0)));
+        }
+    }, true);
+
+    window.addEventListener('unhandledrejection', function (e) {
+        var r = e && e.reason;
+        var msg = r && (r.message || r.statusText || (r.status ? 'HTTP ' + r.status : null)) || String(r);
+        report('unhandled_rejection', msg, r && r.stack);
+    });
+
+    window.__phantomClientErrors = { report: report };
+})();

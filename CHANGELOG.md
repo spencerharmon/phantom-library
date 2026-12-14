@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Client error metrics: `phantom_client_errors_total{source,client,kind,route}` (OTLP + Prometheus)
+  and `ClientError …` WARNING log lines. `server_observed`: every playback request (stream,
+  PlaybackInfo, LiveStreams/Open, HLS) that returns an error status, with the client/device from the
+  auth claims — covers native players (Android, Xbox). `client_report`: web clients (browser, Xbox
+  WebView) post JS errors, unhandled rejections and video media errors to
+  `POST /Plugins/PhantomLibrary/ClientErrors` (from badges.js; deduplicated, 30/min per device).
+- Client reproduction harnesses: `tools/client-repro/android-direct-play.sh` (Android direct-play
+  request replay) and `tools/client-repro/xbox-webview.mjs` (Xbox WebView simulation with the UWP
+  app's player/intercept hooks); see `docs/agents/client-repro.md`.
 - Home shelf rotation with temperature. Each user's genre and channel shelves are
   re-drawn every `CuratedHomeRotationHours` (12): sampled without replacement
   with probability ∝ exp(affinity / `CuratedHomeTemperature`) (0.35), so the

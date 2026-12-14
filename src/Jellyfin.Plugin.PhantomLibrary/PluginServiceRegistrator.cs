@@ -166,6 +166,7 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<Diagnostics.PhantomRemovalLedger>();
         serviceCollection.AddHostedService<Diagnostics.CatalogueRemovalMonitor>();
         serviceCollection.AddTransient<Microsoft.AspNetCore.Hosting.IStartupFilter, Diagnostics.MissingItemRequestLoggerStartupFilter>();
+        serviceCollection.AddTransient<Microsoft.AspNetCore.Hosting.IStartupFilter, Diagnostics.PlaybackErrorObserverStartupFilter>();
 
         // User-driven TMDB import on search; streaming-service / network shelves.
         serviceCollection.AddSingleton<SearchImportService>();
