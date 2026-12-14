@@ -33,6 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   full-page shelf, each with Pin to Home (`GET /Plugins/PhantomLibrary/Shelves/Catalog`).
 
 ### Fixed
+- OTLP metrics: `OTEL_EXPORTER_OTLP_PROTOCOL` was ignored (the saved-config default "grpc" always
+  won), so an env-configured color sent gRPC to Mimir's HTTP `/otlp/v1/metrics` and exported
+  nothing. When the endpoint comes from the environment, the protocol now does too.
 - Cold first play failed on Jellyfin for Android (`ArgumentNullException: mediaSource`
   on every `/Videos/{id}/stream`): the native-open source reported a path-hash id, but
   Android requests the stream with only `MediaSourceId` (no LiveStreamId) and, once

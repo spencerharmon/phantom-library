@@ -202,10 +202,16 @@ public sealed class PhantomMetricsExporter : IHostedService, IDisposable
 
     internal static OtlpExportProtocol ResolveProtocol(PluginConfiguration config)
     {
+        // The protocol belongs with whichever source supplied the endpoint: when the endpoint
+        // comes from the environment (no endpoint in saved config), so does the protocol. The
+        // config default is "grpc" (never empty), which previously made the env value unreachable
+        // and sent HTTP-only collectors (Mimir /otlp/v1/metrics) gRPC.
         var raw = config.MetricsOtlpProtocol;
-        if (string.IsNullOrWhiteSpace(raw))
+        var envProtocol = Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_PROTOCOL");
+        if (string.IsNullOrWhiteSpace(raw)
+            || (string.IsNullOrWhiteSpace(config.MetricsOtlpEndpoint) && !string.IsNullOrWhiteSpace(envProtocol)))
         {
-            raw = Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_PROTOCOL");
+            raw = envProtocol;
         }
 
         return raw?.Trim().ToUpperInvariant() switch

@@ -768,6 +768,25 @@ public sealed class PhantomFlowMetricsTests
     }
 
     [Theory]
+    [InlineData("", "http/protobuf", OtlpExportProtocol.HttpProtobuf)]                         // env-only deployment: env protocol wins over the "grpc" default
+    [InlineData("http://collector:4317", "http/protobuf", OtlpExportProtocol.Grpc)]           // endpoint in saved config: its protocol ("grpc" default) wins
+    public void ResolveProtocol_EnvProtocolFollowsEnvEndpoint(string configEndpoint, string envProtocol, OtlpExportProtocol expected)
+    {
+        var config = new PluginConfiguration { MetricsOtlpEndpoint = configEndpoint };
+        var key = "OTEL_EXPORTER_OTLP_PROTOCOL";
+        var previous = Environment.GetEnvironmentVariable(key);
+        try
+        {
+            Environment.SetEnvironmentVariable(key, envProtocol);
+            Assert.Equal(expected, PhantomMetricsExporter.ResolveProtocol(config));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(key, previous);
+        }
+    }
+
+    [Theory]
     [InlineData(PhantomDbBackend.Postgres, "postgres")]
     [InlineData(PhantomDbBackend.Sqlite, "sqlite")]
     public void BackendTag_MapsRuntimeBackendToLabel(PhantomDbBackend backend, string expected)
