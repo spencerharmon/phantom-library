@@ -78,7 +78,15 @@ public sealed class PhantomLibraryClientErrorsController : ControllerBase
         }
 
         var kind = report.Kind is not null && ClientErrorMetrics.ReportKinds.Contains(report.Kind) ? report.Kind : "other";
-        ClientErrorMetrics.Record(ClientErrorMetrics.SourceClientReport, ClientErrorMetrics.NormaliseClient(client), kind, RouteOf(report.Url));
+        // The Xbox app's WebView may identify as plain jellyfin-web; its user agent says Xbox.
+        var label = ClientErrorMetrics.NormaliseClient(client);
+        if ((label == "web" || label == "unknown" || label == "other")
+            && (report.UserAgent ?? string.Empty).Contains("Xbox", StringComparison.OrdinalIgnoreCase))
+        {
+            label = "xbox";
+        }
+
+        ClientErrorMetrics.Record(ClientErrorMetrics.SourceClientReport, label, kind, RouteOf(report.Url));
         _logger.LogWarning(
             "ClientError client_report: {Kind} on {Client} ({Device}) user {UserId} at {Url}: {Message} | item {ItemId} source {MediaSourceId} mediaError {MediaErrorCode} | ua {UserAgent} | {Stack}",
             kind,
