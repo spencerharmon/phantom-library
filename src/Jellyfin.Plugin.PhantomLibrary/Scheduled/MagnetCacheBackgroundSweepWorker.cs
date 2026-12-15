@@ -155,14 +155,24 @@ public sealed class MagnetCacheBackgroundSweepWorker : IHostedService, IDisposab
             foreach (var item in candidates)
             {
                 serviceStopping.ThrowIfCancellationRequested();
-                await _db.EnqueueMagnetCacheJobAsync(
-                    item.TmdbId,
-                    item.Type,
-                    item.Season,
-                    item.Episode,
-                    preset,
-                    PhantomDb.BackgroundSweepMagnetCachePriority,
-                    serviceStopping).ConfigureAwait(false);
+                try
+                {
+                    await _db.EnqueueMagnetCacheJobAsync(
+                        item.TmdbId,
+                        item.Type,
+                        item.Season,
+                        item.Episode,
+                        preset,
+                        PhantomDb.BackgroundSweepMagnetCachePriority,
+                        serviceStopping).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // One bad tuple must not abort the batch (or stall the walk).
+                    _logger.LogWarning(ex, "Magnet-cache background sweep could not enqueue {Type}/{Tmdb} s{Season}e{Episode}", item.Type, item.TmdbId, item.Season, item.Episode);
+                    continue;
+                }
+
                 _logger.LogInformation(
                     "Magnet-cache background sweep enqueued {Type}/{Tmdb} s{Season}e{Episode}",
                     item.Type, item.TmdbId, item.Season, item.Episode);
