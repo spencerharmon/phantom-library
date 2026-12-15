@@ -33,6 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   full-page shelf, each with Pin to Home (`GET /Plugins/PhantomLibrary/Shelves/Catalog`).
 
 ### Fixed
+- Full-page shelves were slow on first open (1–8 s): each shelf rebuilt EVERY uncapped shelf of
+  its media type and kept one. The uncapped row set is now built once per (user, media type) and
+  cached stale-while-revalidate (fresh 10 min, served up to 2 h while one background rebuild
+  runs; at most 24 sets, oldest evicted); every full shelf and the Genres / Channels catalogue
+  slice it. `HomePreloadWorker` keeps each user active in the last 30 days warm (Home + movie +
+  TV sets) every 20 min — one build at a time with 5 s pauses, so it never runs builds in
+  parallel with itself.
 - Home loaded slowly: `/Plugins/PhantomLibrary/Shelves` rebuilt every shelf for both channels
   plus the taste profile on every request (~7 s), and the shelves waited for it. Now: movies,
   TV and the taste profile build concurrently; the result is cached per user and served

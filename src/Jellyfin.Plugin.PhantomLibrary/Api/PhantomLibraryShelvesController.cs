@@ -278,6 +278,21 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (ShelvesResponse Response, DateTimeOffset BuiltAt)> HomeCache = new(StringComparer.Ordinal);
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<ShelvesResponse>> HomeBuilds = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Preload (HomePreloadWorker): rebuild the user's Home and both full-shelf row sets, one build
+    /// at a time with <paramref name="gap"/> between them so preloading never adds more than one
+    /// concurrent build to the server.
+    /// </summary>
+    internal async Task PreloadAsync(Guid userId, TimeSpan gap, CancellationToken ct)
+    {
+        var key = userId.ToString("N", CultureInfo.InvariantCulture);
+        await RebuildHomeAsync(key, userId).WaitAsync(ct).ConfigureAwait(false);
+        await Task.Delay(gap, ct).ConfigureAwait(false);
+        await GetFullRowsAsync(userId, isSeries: false, includeUnavailable: false, forceRebuild: true).WaitAsync(ct).ConfigureAwait(false);
+        await Task.Delay(gap, ct).ConfigureAwait(false);
+        await GetFullRowsAsync(userId, isSeries: true, includeUnavailable: false, forceRebuild: true).WaitAsync(ct).ConfigureAwait(false);
+    }
+
     /// <summary>Drops a user's cached Home (after a pin change).</summary>
     internal static void InvalidateHome(Guid userId) => HomeCache.TryRemove(userId.ToString("N", CultureInfo.InvariantCulture), out _);
 
@@ -436,37 +451,15 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
 
         _ = TryGetCurrentUserId(out var userId);
         var config = Plugin.Instance?.Configuration ?? new Configuration.PluginConfiguration();
-        var cacheKey = string.Create(CultureInfo.InvariantCulture, $"{userId:N}|{key}|{includeUnavailable}");
-        var now = DateTimeOffset.UtcNow;
-        if (!FullShelfCache.TryGetValue(cacheKey, out var cached) || cached.Expires <= now)
+        var entry = await GetFullRowsAsync(userId, isSeries, includeUnavailable).ConfigureAwait(false);
+        var cached = entry.MembersOf(category, ToShelfItem);
+        if (cached is null)
         {
-            // Not tied to the request: the build is cached for the following chunk requests,
-            // so finishing it after a client navigates away is still useful.
-            var built = await BuildFullShelfAsync(userId, category, isSeries, includeUnavailable, config, CancellationToken.None).ConfigureAwait(false);
-            if (built is null)
-            {
-                return NotFound();
-            }
-
-            if (FullShelfCache.Count >= FullShelfCacheMaxEntries)
-            {
-                foreach (var stale in FullShelfCache.Where(kv => kv.Value.Expires <= now).Select(kv => kv.Key).ToList())
-                {
-                    FullShelfCache.TryRemove(stale, out _);
-                }
-
-                if (FullShelfCache.Count >= FullShelfCacheMaxEntries)
-                {
-                    FullShelfCache.Clear();
-                }
-            }
-
-            cached = (built.Value.Title, built.Value.Members, now + FullShelfCacheTtl);
-            FullShelfCache[cacheKey] = cached;
+            return NotFound();
         }
 
-        var title = cached.Title;
-        var members = cached.Members;
+        var title = cached.Value.Title;
+        var members = cached.Value.Members;
         var start = Math.Clamp(startIndex, 0, members.Count);
         var take = Math.Clamp(limit, 1, 500);
         return Ok(new ShelfPage
@@ -483,52 +476,103 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
         });
     }
 
-    // Paging a full-page shelf re-requests the same membership chunk by chunk; building it is
-    // O(catalogue), so keep each (user, shelf, toggle) briefly.
-    private static readonly TimeSpan FullShelfCacheTtl = TimeSpan.FromMinutes(2);
-    private const int FullShelfCacheMaxEntries = 64;
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Title, IReadOnlyList<ShelfItem> Members, DateTimeOffset Expires)> FullShelfCache = new(StringComparer.Ordinal);
+    // Every full-page shelf (and the Genres / Channels catalogue) is a slice of the same uncapped
+    // row set per (user, media type, toggle), which costs seconds to build (O(catalogue)). Build
+    // it once, cache it stale-while-revalidate (fresh FullFreshFor, served while one background
+    // rebuild runs up to FullServeStaleFor), and slice per shelf. Bounded to FullRowsMaxEntries
+    // entries, oldest evicted first.
+    private static readonly TimeSpan FullFreshFor = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan FullServeStaleFor = TimeSpan.FromHours(2);
+    private const int FullRowsMaxEntries = 24;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, FullRows> FullRowsCache = new(StringComparer.Ordinal);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<FullRows>> FullRowsBuilds = new(StringComparer.Ordinal);
 
-    private async Task<(string Title, IReadOnlyList<ShelfItem> Members)?> BuildFullShelfAsync(
-        Guid userId,
-        string category,
-        bool isSeries,
-        bool includeUnavailable,
-        Configuration.PluginConfiguration config,
-        CancellationToken ct)
+    /// <summary>One user's uncapped shelves of one media type, plus lazily converted per-shelf members.</summary>
+    internal sealed class FullRows
     {
-        var collections = CollectionsFor(config);
-        IReadOnlyList<CuratedRow> rows;
-        if (isSeries)
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Title, IReadOnlyList<ShelfItem> Members)?> _members = new(StringComparer.Ordinal);
+
+        public FullRows(IReadOnlyList<CuratedRow> rows, DateTimeOffset builtAt)
         {
-            rows = _shows is null
-                ? Array.Empty<CuratedRow>()
-                : await _shows.BuildShelfRowsAsync(userId, int.MaxValue, includeUnavailable, collections, ct).ConfigureAwait(false);
-        }
-        else
-        {
-            rows = _movies is null
-                ? Array.Empty<CuratedRow>()
-                : await _movies.BuildShelfRowsAsync(userId, int.MaxValue, includeUnavailable, collections, ct).ConfigureAwait(false);
+            Rows = rows;
+            BuiltAt = builtAt;
         }
 
-        var row = CuratedRows.Find(rows, category);
-        if (row is null)
-        {
-            return null;
-        }
+        public IReadOnlyList<CuratedRow> Rows { get; }
 
-        var members = new List<ShelfItem>(row.Items.Count);
-        foreach (var item in row.Items)
-        {
-            var shelfItem = ToShelfItem(item);
-            if (shelfItem is not null)
+        public DateTimeOffset BuiltAt { get; }
+
+        public (string Title, IReadOnlyList<ShelfItem> Members)? MembersOf(string category, Func<ChannelItemInfo, ShelfItem?> convert)
+            => _members.GetOrAdd(category, c =>
             {
-                members.Add(shelfItem);
+                var row = CuratedRows.Find(Rows, c);
+                if (row is null)
+                {
+                    return null;
+                }
+
+                var members = new List<ShelfItem>(row.Items.Count);
+                foreach (var item in row.Items)
+                {
+                    if (convert(item) is { } shelfItem)
+                    {
+                        members.Add(shelfItem);
+                    }
+                }
+
+                return (row.Title, members);
+            });
+    }
+
+    /// <summary>The user's uncapped rows for a media type, from cache (stale-while-revalidate) or a single-flight build.</summary>
+    internal async Task<FullRows> GetFullRowsAsync(Guid userId, bool isSeries, bool includeUnavailable, bool forceRebuild = false)
+    {
+        var key = string.Create(CultureInfo.InvariantCulture, $"{userId:N}|{(isSeries ? "tv" : "movie")}|{includeUnavailable}");
+        var now = DateTimeOffset.UtcNow;
+        if (!forceRebuild && FullRowsCache.TryGetValue(key, out var cached) && now - cached.BuiltAt < FullServeStaleFor)
+        {
+            if (now - cached.BuiltAt >= FullFreshFor)
+            {
+                _ = BuildFullRowsAsync(key, userId, isSeries, includeUnavailable);
             }
+
+            return cached;
         }
 
-        return (row.Title, members);
+        return await BuildFullRowsAsync(key, userId, isSeries, includeUnavailable).ConfigureAwait(false);
+    }
+
+    private Task<FullRows> BuildFullRowsAsync(string key, Guid userId, bool isSeries, bool includeUnavailable)
+    {
+        return FullRowsBuilds.GetOrAdd(key, buildKey => Task.Run(async () =>
+        {
+            try
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var config = Plugin.Instance?.Configuration ?? new Configuration.PluginConfiguration();
+                var collections = CollectionsFor(config);
+                IReadOnlyList<CuratedRow> rows = isSeries
+                    ? (_shows is null ? Array.Empty<CuratedRow>() : await _shows.BuildShelfRowsAsync(userId, int.MaxValue, includeUnavailable, collections, CancellationToken.None).ConfigureAwait(false))
+                    : (_movies is null ? Array.Empty<CuratedRow>() : await _movies.BuildShelfRowsAsync(userId, int.MaxValue, includeUnavailable, collections, CancellationToken.None).ConfigureAwait(false));
+                var entry = new FullRows(rows, DateTimeOffset.UtcNow);
+                while (FullRowsCache.Count >= FullRowsMaxEntries)
+                {
+                    var oldest = FullRowsCache.OrderBy(kv => kv.Value.BuiltAt).FirstOrDefault();
+                    if (oldest.Key is null || !FullRowsCache.TryRemove(oldest.Key, out var removed))
+                    {
+                        break;
+                    }
+                }
+
+                FullRowsCache[buildKey] = entry;
+                _logger.LogInformation("Full shelves built for {Key} in {Ms} ms ({Rows} rows)", buildKey, sw.ElapsedMilliseconds, rows.Count);
+                return entry;
+            }
+            finally
+            {
+                FullRowsBuilds.TryRemove(buildKey, out var unused);
+            }
+        }));
     }
 
     /// <summary>Every genre and channel shelf available to the user (Genres / Channels pages).</summary>
@@ -546,7 +590,7 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
         if (!CatalogCache.TryGetValue(cacheKey, out var cached) || cached.Expires <= now)
         {
             var entries = await BuildCatalogEntriesAsync(userId, config, CancellationToken.None).ConfigureAwait(false);
-            if (CatalogCache.Count >= FullShelfCacheMaxEntries)
+            if (CatalogCache.Count >= 64)
             {
                 CatalogCache.Clear();
             }
@@ -659,12 +703,12 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
 
         if (_movies is not null)
         {
-            Add(await _movies.BuildShelfRowsAsync(userId, int.MaxValue, false, collections, ct).ConfigureAwait(false), "Movie", "movie");
+            Add((await GetFullRowsAsync(userId, false, false).ConfigureAwait(false)).Rows, "Movie", "movie");
         }
 
         if (_shows is not null)
         {
-            Add(await _shows.BuildShelfRowsAsync(userId, int.MaxValue, false, collections, ct).ConfigureAwait(false), "Series", "tv");
+            Add((await GetFullRowsAsync(userId, true, false).ConfigureAwait(false)).Rows, "Series", "tv");
         }
 
         return entries

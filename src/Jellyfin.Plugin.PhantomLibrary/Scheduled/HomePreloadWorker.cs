@@ -1,0 +1,76 @@
+using System;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Jellyfin.Plugin.PhantomLibrary.Api;
+using MediaBrowser.Controller.Library;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+namespace Jellyfin.Plugin.PhantomLibrary.Scheduled;
+
+/// <summary>
+/// Keeps every recently active user's Home and full-page shelves built, so neither ever waits on
+/// a cold build (Home ~4 s, a full shelf up to ~8 s). Gentle by design: users are processed one
+/// at a time and each user's three builds (Home, movie shelves, TV shelves) run sequentially with
+/// a pause between them — at most one preload build runs at any moment, never concurrently with
+/// itself. Rounds repeat inside the caches' stale windows (Home 30 min, full shelves 2 h).
+/// </summary>
+public sealed class HomePreloadWorker : BackgroundService
+{
+    private static readonly TimeSpan StartupDelay = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan Round = TimeSpan.FromMinutes(20);
+    private static readonly TimeSpan Gap = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan ActiveWithin = TimeSpan.FromDays(30);
+
+    private readonly IServiceProvider _services;
+    private readonly IUserManager _users;
+    private readonly ILogger<HomePreloadWorker> _logger;
+
+    /// <summary>Initializes a new instance of the <see cref="HomePreloadWorker"/> class.</summary>
+    public HomePreloadWorker(IServiceProvider services, IUserManager users, ILogger<HomePreloadWorker> logger)
+    {
+        _services = services ?? throw new ArgumentNullException(nameof(services));
+        _users = users ?? throw new ArgumentNullException(nameof(users));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+    }
+
+    /// <inheritdoc />
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        try
+        {
+            await Task.Delay(StartupDelay, stoppingToken).ConfigureAwait(false);
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                var started = DateTimeOffset.UtcNow;
+                var users = _users.GetUsers()
+                    .Where(u => u.LastActivityDate is null || DateTime.UtcNow - u.LastActivityDate.Value < ActiveWithin)
+                    .Select(u => u.Id)
+                    .ToList();
+                var shelves = ActivatorUtilities.CreateInstance<PhantomLibraryShelvesController>(_services);
+                foreach (var userId in users)
+                {
+                    try
+                    {
+                        await shelves.PreloadAsync(userId, Gap, stoppingToken).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _logger.LogWarning(ex, "Home preload failed for user {UserId}", userId);
+                    }
+
+                    await Task.Delay(Gap, stoppingToken).ConfigureAwait(false);
+                }
+
+                _logger.LogInformation("Home preload: {Users} users in {Seconds:F0} s", users.Count, (DateTimeOffset.UtcNow - started).TotalSeconds);
+                var wait = Round - (DateTimeOffset.UtcNow - started);
+                await Task.Delay(wait > TimeSpan.FromMinutes(1) ? wait : TimeSpan.FromMinutes(1), stoppingToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+        }
+    }
+}

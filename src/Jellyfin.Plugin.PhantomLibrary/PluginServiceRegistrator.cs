@@ -175,6 +175,7 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<ShelfPinStore>();
         serviceCollection.AddHostedService<ProviderCollectionRefresher>();
         serviceCollection.AddHostedService<GenreBackfillWorker>();
+        serviceCollection.AddHostedService<HomePreloadWorker>();
 
         // SeriesAutopilot (stage-2.1 stub; rewritten in Stage 5.2).
         serviceCollection.AddSingleton<SeriesAutopilot>();
