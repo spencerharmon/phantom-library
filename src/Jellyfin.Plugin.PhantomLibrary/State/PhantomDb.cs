@@ -2303,10 +2303,13 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
         ArgumentNullException.ThrowIfNull(preset);
         await using var conn = await OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = @"SELECT ai.tmdb_id, ai.type, ai.season, ai.episode
+        // The cursor predicate is only emitted when there is a cursor: an untyped NULL
+        // parameter in "@p IS NULL" cannot be typed by PostgreSQL (42P08).
+        var resume = after is null ? string.Empty : "AND (ai.tmdb_id, ai.season, ai.episode) > (@afterTmdb, @afterSeason, @afterEpisode)";
+        cmd.CommandText = $@"SELECT ai.tmdb_id, ai.type, ai.season, ai.episode
             FROM availability_items ai
             WHERE ai.status='available'
-              AND (@afterTmdb IS NULL OR (ai.tmdb_id, ai.season, ai.episode) > (@afterTmdb, @afterSeason, @afterEpisode))
+              {resume}
               AND NOT EXISTS (
                   SELECT 1 FROM source_candidates sc
                   WHERE sc.tmdb_id=ai.tmdb_id AND sc.type=ai.type AND sc.season=ai.season AND sc.episode=ai.episode
@@ -2322,9 +2325,12 @@ CREATE INDEX IF NOT EXISTS idx_magnet_cache_jobs_claim
         cmd.AddWithValue("@preset", preset);
         cmd.AddWithValue("@now", now.ToUnixTimeSeconds());
         cmd.AddWithValue("@limit", Math.Max(1, limit));
-        cmd.AddWithValue("@afterTmdb", after is { } a1 ? a1.TmdbId : (object)DBNull.Value);
-        cmd.AddWithValue("@afterSeason", after is { } a2 ? a2.Season : (object)DBNull.Value);
-        cmd.AddWithValue("@afterEpisode", after is { } a3 ? a3.Episode : (object)DBNull.Value);
+        if (after is { } cursor)
+        {
+            cmd.AddWithValue("@afterTmdb", cursor.TmdbId);
+            cmd.AddWithValue("@afterSeason", cursor.Season);
+            cmd.AddWithValue("@afterEpisode", cursor.Episode);
+        }
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         var results = new List<(int, string, int, int)>();
         while (await r.ReadAsync(ct).ConfigureAwait(false))
