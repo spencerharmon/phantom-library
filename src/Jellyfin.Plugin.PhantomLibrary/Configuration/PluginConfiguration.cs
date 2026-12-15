@@ -217,11 +217,19 @@ public class PluginConfiguration : BasePluginConfiguration
         ProviderCollectionsRefreshHours = 12;
         CuratedHomeMaxCollectionRails = 4;
         CuratedHomeRotationHours = 12;
+        ShelvesRebuildHours = 12;
         CuratedHomeTemperature = 0.35;
         CuratedHomeInterestRails = 6;
         FullShelfWindowTitles = 240;
         FullShelfLeanWindowTitles = 60;
     }
+
+    /// <summary>
+    /// Gets or sets how often (hours) a user's Home and full-page shelves are rebuilt at most.
+    /// Between rebuilds the cached shelves are served (pin changes rebuild immediately). The
+    /// preload keeps each active user within this window. Default 12.
+    /// </summary>
+    public int ShelvesRebuildHours { get; set; }
 
     /// <summary>
     /// Gets or sets how often (hours) each user's Home genre / channel shelves are re-drawn.

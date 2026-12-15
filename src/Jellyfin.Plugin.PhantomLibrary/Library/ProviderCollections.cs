@@ -162,6 +162,9 @@ public sealed class ProviderCollectionStore
     private long _version;
     private long _changedAtTicks;
 
+    /// <summary>Gets how many collections are loaded.</summary>
+    public int Count => _snapshots.Count;
+
     /// <summary>Gets a counter that changes whenever any collection's membership changes (cache key for built shelves).</summary>
     public long Version => Interlocked.Read(ref _version);
 

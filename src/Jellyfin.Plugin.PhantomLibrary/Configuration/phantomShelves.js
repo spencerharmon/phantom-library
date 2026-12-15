@@ -978,6 +978,24 @@
         try { back.focus({ preventScroll: true }); } catch (e) {}
     }
 
+    /* Jellyfin's own Continue Watching / Next Up (the recently played sections) stay at the very
+     * top of Home: move any of them that render below our shelves above them. Both mark their
+     * item list with data-monitor="videoplayback,markplayed". Sections fill in asynchronously,
+     * so this runs on every Home mutation (cheap: one querySelectorAll on the container). */
+    var RECENT_SELECTOR = '[data-monitor="videoplayback,markplayed"]';
+    function hoistRecentlyPlayed(container) {
+        var wrap = container.querySelector('#' + SENTINEL_ID);
+        if (!wrap || wrap.parentNode !== container) { return; }
+        var lists = container.querySelectorAll(RECENT_SELECTOR);
+        for (var i = 0; i < lists.length; i++) {
+            var section = lists[i];
+            while (section && section.parentNode !== container) { section = section.parentNode; }
+            if (!section || section === wrap) { continue; }
+            // DOCUMENT_POSITION_FOLLOWING (4): the section is after our shelves.
+            if (wrap.compareDocumentPosition(section) & 4) { container.insertBefore(section, wrap); }
+        }
+    }
+
     var reinjectTimer = null;
     function maybeInject() {
         var container = homeContainer();
@@ -987,12 +1005,12 @@
         if (!container) { return; }                       // not on Home
         if (fullKey) { renderFull(container, fullKey); return; }
         if (browseKind) { renderBrowse(container, browseKind); return; }
-        if (container.querySelector('#' + SENTINEL_ID)) { return; } // already done
+        if (container.querySelector('#' + SENTINEL_ID)) { hoistRecentlyPlayed(container); return; } // already done
         fetchShelves().then(function (payload) {
             // Re-resolve the container: the SPA may have re-rendered Home while
             // the request was in flight.
             var live = homeContainer();
-            if (live) { render(live, payload); }
+            if (live) { render(live, payload); hoistRecentlyPlayed(live); }
         }, function (err) {
             warn('shelves fetch failed', err);
         });

@@ -15,12 +15,14 @@ namespace Jellyfin.Plugin.PhantomLibrary.Scheduled;
 /// a cold build (Home ~4 s, a full shelf up to ~8 s). Gentle by design: users are processed one
 /// at a time and each user's three builds (Home, movie shelves, TV shelves) run sequentially with
 /// a pause between them — at most one preload build runs at any moment, never concurrently with
-/// itself. Rounds repeat inside the caches' stale windows (Home 30 min, full shelves 2 h).
+/// itself. Each user is rebuilt at most once per ShelvesRebuildHours (default 12 h).
 /// </summary>
 public sealed class HomePreloadWorker : BackgroundService
 {
     private static readonly TimeSpan StartupDelay = TimeSpan.FromMinutes(2);
-    private static readonly TimeSpan Round = TimeSpan.FromMinutes(20);
+    // Rounds are frequent but cheap: a user is only rebuilt once their cached shelves are older
+    // than ShelvesRebuildHours (default 12 h).
+    private static readonly TimeSpan Round = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan Gap = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ActiveWithin = TimeSpan.FromDays(30);
 

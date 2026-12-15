@@ -262,9 +262,9 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
         var now = DateTimeOffset.UtcNow;
         if (HomeCache.TryGetValue(key, out var cached) && now - cached.BuiltAt < HomeServeStaleFor)
         {
-            // Streaming-service / network membership changed since the build (e.g. still loading
-            // after a restart): serve it, rebuild once.
-            if (now - cached.BuiltAt >= HomeFreshFor || cached.Version != _collections.Version)
+            // Built while streaming-service / network collections were still loading (after a
+            // restart): serve it, rebuild once. Routine membership refreshes do not rebuild.
+            if (now - cached.BuiltAt >= HomeFreshFor || cached.Collections < _collections.Count)
             {
                 _ = RebuildHomeAsync(key, userId);
             }
@@ -275,9 +275,15 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
         return Ok(await RebuildHomeAsync(key, userId).WaitAsync(ct).ConfigureAwait(false));
     }
 
-    private static readonly TimeSpan HomeFreshFor = TimeSpan.FromMinutes(3);
-    private static readonly TimeSpan HomeServeStaleFor = TimeSpan.FromMinutes(30);
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (ShelvesResponse Response, DateTimeOffset BuiltAt, long Version)> HomeCache = new(StringComparer.Ordinal);
+    /// <summary>Rebuild interval per user (config ShelvesRebuildHours, default 12 h, clamped 1 h .. 7 d).</summary>
+    internal static TimeSpan RebuildEvery
+        => TimeSpan.FromHours(Math.Clamp((Plugin.Instance?.Configuration ?? new Configuration.PluginConfiguration()).ShelvesRebuildHours is > 0 and var h ? h : 12, 1, 168));
+
+    private static TimeSpan HomeFreshFor => RebuildEvery;
+
+    // Past this a request waits for a fresh build instead of serving the old one.
+    private static TimeSpan HomeServeStaleFor => RebuildEvery * 2;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (ShelvesResponse Response, DateTimeOffset BuiltAt, int Collections)> HomeCache = new(StringComparer.Ordinal);
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<ShelvesResponse>> HomeBuilds = new(StringComparer.Ordinal);
 
     /// <summary>
@@ -287,12 +293,25 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
     /// </summary>
     internal async Task PreloadAsync(Guid userId, TimeSpan gap, CancellationToken ct)
     {
+        // Rebuild only what is missing or older than RebuildEvery (or built before collections
+        // finished loading): each user is rebuilt at most once per interval.
         var key = userId.ToString("N", CultureInfo.InvariantCulture);
-        await RebuildHomeAsync(key, userId).WaitAsync(ct).ConfigureAwait(false);
-        await Task.Delay(gap, ct).ConfigureAwait(false);
-        await GetFullRowsAsync(userId, isSeries: false, includeUnavailable: false, forceRebuild: true).WaitAsync(ct).ConfigureAwait(false);
-        await Task.Delay(gap, ct).ConfigureAwait(false);
-        await GetFullRowsAsync(userId, isSeries: true, includeUnavailable: false, forceRebuild: true).WaitAsync(ct).ConfigureAwait(false);
+        var now = DateTimeOffset.UtcNow;
+        if (!HomeCache.TryGetValue(key, out var home) || now - home.BuiltAt >= RebuildEvery || home.Collections < _collections.Count)
+        {
+            await RebuildHomeAsync(key, userId).WaitAsync(ct).ConfigureAwait(false);
+            await Task.Delay(gap, ct).ConfigureAwait(false);
+        }
+
+        foreach (var isSeries in new[] { false, true })
+        {
+            var fullKey = string.Create(CultureInfo.InvariantCulture, $"{userId:N}|{(isSeries ? "tv" : "movie")}|False");
+            if (!FullRowsCache.TryGetValue(fullKey, out var full) || now - full.BuiltAt >= RebuildEvery || full.Collections < _collections.Count)
+            {
+                await GetFullRowsAsync(userId, isSeries, includeUnavailable: false, forceRebuild: true).WaitAsync(ct).ConfigureAwait(false);
+                await Task.Delay(gap, ct).ConfigureAwait(false);
+            }
+        }
     }
 
     /// <summary>Drops a user's cached Home (after a pin change).</summary>
@@ -305,14 +324,14 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
         {
             try
             {
-                var version = _collections.Version;
+                var collectionCount = _collections.Count;
                 var response = await BuildHomeAsync(userId, CancellationToken.None).ConfigureAwait(false);
                 if (HomeCache.Count > 1000)
                 {
                     HomeCache.Clear();
                 }
 
-                HomeCache[key] = (response, DateTimeOffset.UtcNow, version);
+                HomeCache[key] = (response, DateTimeOffset.UtcNow, collectionCount);
                 return response;
             }
             catch (Exception ex)
@@ -484,8 +503,9 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
     // it once, cache it stale-while-revalidate (fresh FullFreshFor, served while one background
     // rebuild runs up to FullServeStaleFor), and slice per shelf. Bounded to FullRowsMaxEntries
     // entries, oldest evicted first.
-    private static readonly TimeSpan FullFreshFor = TimeSpan.FromMinutes(10);
-    private static readonly TimeSpan FullServeStaleFor = TimeSpan.FromHours(2);
+    private static TimeSpan FullFreshFor => RebuildEvery;
+
+    private static TimeSpan FullServeStaleFor => RebuildEvery * 2;
     private const int FullRowsMaxEntries = 24;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, FullRows> FullRowsCache = new(StringComparer.Ordinal);
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<FullRows>> FullRowsBuilds = new(StringComparer.Ordinal);
@@ -495,14 +515,14 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
     {
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Title, IReadOnlyList<ShelfItem> Members)?> _members = new(StringComparer.Ordinal);
 
-        public FullRows(IReadOnlyList<CuratedRow> rows, DateTimeOffset builtAt, long version)
+        public FullRows(IReadOnlyList<CuratedRow> rows, DateTimeOffset builtAt, int collections)
         {
             Rows = rows;
             BuiltAt = builtAt;
-            Version = version;
+            Collections = collections;
         }
 
-        public long Version { get; }
+        public int Collections { get; }
 
         public IReadOnlyList<CuratedRow> Rows { get; }
 
@@ -537,7 +557,7 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
         var now = DateTimeOffset.UtcNow;
         if (!forceRebuild && FullRowsCache.TryGetValue(key, out var cached) && now - cached.BuiltAt < FullServeStaleFor)
         {
-            if (now - cached.BuiltAt >= FullFreshFor || cached.Version != _collections.Version)
+            if (now - cached.BuiltAt >= FullFreshFor || cached.Collections < _collections.Count)
             {
                 _ = BuildFullRowsAsync(key, userId, isSeries, includeUnavailable);
             }
@@ -555,13 +575,13 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
             try
             {
                 var sw = System.Diagnostics.Stopwatch.StartNew();
-                var version = _collections.Version;
+                var collectionCount = _collections.Count;
                 var config = Plugin.Instance?.Configuration ?? new Configuration.PluginConfiguration();
                 var collections = CollectionsFor(config);
                 IReadOnlyList<CuratedRow> rows = isSeries
                     ? (_shows is null ? Array.Empty<CuratedRow>() : await _shows.BuildShelfRowsAsync(userId, int.MaxValue, includeUnavailable, collections, CancellationToken.None).ConfigureAwait(false))
                     : (_movies is null ? Array.Empty<CuratedRow>() : await _movies.BuildShelfRowsAsync(userId, int.MaxValue, includeUnavailable, collections, CancellationToken.None).ConfigureAwait(false));
-                var entry = new FullRows(rows, DateTimeOffset.UtcNow, version);
+                var entry = new FullRows(rows, DateTimeOffset.UtcNow, collectionCount);
 
                 // Convert every shelf now (off the request path) so opening any of them is a slice.
                 // Existence is checked once per unique title in batches — per-card lookups made

@@ -233,6 +233,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SwarmHealthServiceUrl` is empty. Metrics: `phantom_swarm_health_*`.
 
 ### Changed
+- Shelves rebuild at most once per `ShelvesRebuildHours` (default 12) per user: Home and
+  full-page shelf caches stay fresh for that long (served stale up to 2x while one rebuild runs);
+  the preload checks every 30 min and only rebuilds sets older than the interval. Pin changes
+  still rebuild immediately; a collection change only forces a rebuild of sets built before the
+  collections finished loading.
+- Home: Jellyfin's Continue Watching / Next Up (recently played) sections are moved above the
+  Phantom shelves.
 - Source search queries every enabled Prowlarr indexer separately (discovered at
   runtime from `/api/v1/indexer`, TTL-cached) concurrently with Torrentio instead
   of one aggregate `/api/v1/search`. Results are ranked after a budget
