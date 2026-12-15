@@ -557,9 +557,12 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
                 var entry = new FullRows(rows, DateTimeOffset.UtcNow);
 
                 // Convert every shelf now (off the request path) so opening any of them is a slice.
+                // Existence is checked once per unique title in batches — per-card lookups made
+                // this tens of thousands of DB round trips.
+                var existing = ExistingItemIds(rows);
                 foreach (var row in rows)
                 {
-                    entry.MembersOf(row.Key, ToShelfItem);
+                    entry.MembersOf(row.Key, item => ToShelfItem(item, existing));
                 }
                 while (FullRowsCache.Count >= FullRowsMaxEntries)
                 {
@@ -1021,7 +1024,59 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
     /// Map a curated-row channel item to a navigable shelf item, or null when its
     /// Jellyfin guid does not resolve (core has not wrapped it yet / not a leaf).
     /// </summary>
-    private ShelfItem? ToShelfItem(ChannelItemInfo item)
+    private ShelfItem? ToShelfItem(ChannelItemInfo item) => ToShelfItem(item, null);
+
+    /// <summary>
+    /// Ids of <paramref name="rows"/>' items that core has wrapped into a BaseItem, checked in
+    /// batched queries (one per <see cref="ExistBatch"/> ids) instead of one lookup per card.
+    /// </summary>
+    private HashSet<Guid> ExistingItemIds(IReadOnlyList<CuratedRow> rows)
+    {
+        var ids = new HashSet<Guid>();
+        foreach (var row in rows)
+        {
+            foreach (var item in row.Items)
+            {
+                if (ShelfGuid(item) is { } g)
+                {
+                    ids.Add(g.Guid);
+                }
+            }
+        }
+
+        var existing = new HashSet<Guid>();
+        var all = ids.ToArray();
+        for (var i = 0; i < all.Length; i += ExistBatch)
+        {
+            var chunk = all.Skip(i).Take(ExistBatch).ToArray();
+            foreach (var found in _libraryManager.GetItemIds(new InternalItemsQuery { ItemIds = chunk, EnableTotalRecordCount = false }))
+            {
+                existing.Add(found);
+            }
+        }
+
+        return existing;
+    }
+
+    private const int ExistBatch = 500;
+
+    private (Guid Guid, string Type)? ShelfGuid(ChannelItemInfo item)
+    {
+        if (item is null || !ChannelItemId.TryParse(item.Id, out var parsed))
+        {
+            return null;
+        }
+
+        return parsed.Kind switch
+        {
+            ChannelItemId.KindMovie => (_libraryManager.GetNewItemId(parsed.Encode() + ChannelIds.MoviesName + "16", typeof(Movie)), "Movie"),
+            ChannelItemId.KindSeries => (_libraryManager.GetNewItemId(parsed.Encode() + ChannelIds.ShowsName + "16", typeof(Series)), "Series"),
+            ChannelItemId.KindEpisode => (_libraryManager.GetNewItemId(parsed.Encode() + ChannelIds.ShowsName + "16", typeof(Episode)), "Episode"),
+            _ => null,
+        };
+    }
+
+    private ShelfItem? ToShelfItem(ChannelItemInfo item, HashSet<Guid>? existing)
     {
         if (item is null || !ChannelItemId.TryParse(item.Id, out var parsed))
         {
@@ -1052,7 +1107,7 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
         // Only emit ids core has actually wrapped into a BaseItem, so the client's
         // #/details?id=<guid> navigation always resolves. Dropping the rest is
         // preferable to shipping a non-navigable placeholder.
-        if (_libraryManager.GetItemById(guid) is null)
+        if (existing is not null ? !existing.Contains(guid) : _libraryManager.GetItemById(guid) is null)
         {
             return null;
         }
