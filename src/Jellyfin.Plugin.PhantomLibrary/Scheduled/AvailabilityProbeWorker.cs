@@ -46,6 +46,11 @@ public sealed class AvailabilityProbeWorker : IHostedService, IDisposable
     // "available but empty" row is re-probed ahead of never-probed items.
     private const int StaleAvailableReprobePriority = 50;
 
+    // The stale-available sweep scans every available row (~0.6 s) and finds rows that appear
+    // over hours (candidate TTL expiry): run it at most this often, not on every probe tick.
+    private static readonly TimeSpan StaleAvailableSweepEvery = TimeSpan.FromMinutes(5);
+    private DateTimeOffset _lastStaleAvailableSweep = DateTimeOffset.MinValue;
+
     public AvailabilityProbeWorker(
         PhantomDb db,
         MagnetSelector selector,
@@ -188,19 +193,23 @@ public sealed class AvailabilityProbeWorker : IHostedService, IDisposable
             // either restore a live candidate or confirm unavailability. Movie
             // AND episode rows are promoted uniformly (both carry candidate_magnet
             // + source_candidates), preserving parity.
-            try
+            if (DateTimeOffset.UtcNow - _lastStaleAvailableSweep >= StaleAvailableSweepEvery)
             {
-                var promoted = await _db.MarkStaleAvailableItemsDueAsync(
-                    StaleAvailableReprobePriority, DateTimeOffset.UtcNow, serviceStopping).ConfigureAwait(false);
-                if (promoted > 0)
+                try
                 {
-                    _logger.LogDebug(
-                        "Promoted {Count} stale-available-no-candidate row(s) to eager re-probe", promoted);
+                    _lastStaleAvailableSweep = DateTimeOffset.UtcNow;
+                    var promoted = await _db.MarkStaleAvailableItemsDueAsync(
+                        StaleAvailableReprobePriority, DateTimeOffset.UtcNow, serviceStopping).ConfigureAwait(false);
+                    if (promoted > 0)
+                    {
+                        _logger.LogDebug(
+                            "Promoted {Count} stale-available-no-candidate row(s) to eager re-probe", promoted);
+                    }
                 }
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _logger.LogWarning(ex, "Stale-available eager re-probe promotion failed");
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "Stale-available eager re-probe promotion failed");
+                }
             }
 
             await _db.RescheduleAvailabilityPolicyAsync(ComputePolicyHash(cfg), DateTimeOffset.UtcNow, serviceStopping).ConfigureAwait(false);

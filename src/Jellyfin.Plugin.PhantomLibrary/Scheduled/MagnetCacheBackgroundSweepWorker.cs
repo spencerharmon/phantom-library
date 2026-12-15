@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.PhantomLibrary.Configuration;
@@ -45,6 +46,9 @@ public sealed class MagnetCacheBackgroundSweepWorker : IHostedService, IDisposab
     private CancellationTokenSource? _stopping;
     private Task? _currentTick;
     private int _running;
+
+    // Resume point of the breadth-first walk (null = start of the table).
+    private (int TmdbId, int Season, int Episode)? _cursor;
 
     public MagnetCacheBackgroundSweepWorker(
         PhantomDb db,
@@ -127,7 +131,26 @@ public sealed class MagnetCacheBackgroundSweepWorker : IHostedService, IDisposab
                 preset,
                 batch,
                 DateTimeOffset.UtcNow,
+                _cursor,
                 serviceStopping).ConfigureAwait(false);
+            if (candidates.Count < batch && _cursor is not null)
+            {
+                // Reached the end of the table: wrap to the start for the rest of this batch.
+                var wrapped = await _db.GetAvailableItemsMissingFreshMagnetCacheAsync(
+                    preset,
+                    batch - candidates.Count,
+                    DateTimeOffset.UtcNow,
+                    null,
+                    serviceStopping).ConfigureAwait(false);
+                candidates = candidates.Concat(wrapped.Where(w => !candidates.Contains(w))).ToList();
+                _cursor = null;
+            }
+
+            if (candidates.Count > 0)
+            {
+                var last = candidates[^1];
+                _cursor = (last.TmdbId, last.Season, last.Episode);
+            }
 
             foreach (var item in candidates)
             {

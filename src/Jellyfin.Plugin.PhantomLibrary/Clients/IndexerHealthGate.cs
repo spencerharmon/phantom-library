@@ -50,7 +50,7 @@ public sealed class IndexerHealthGate
 
         while (true)
         {
-            var decision = await _store.TryAcquireAsync(key, owner, interactive, control ? 15000 : _intervalMs, ct).ConfigureAwait(false);
+            var (decision, waitMs) = await _store.TryAcquireWithWaitAsync(key, owner, interactive, control ? 15000 : _intervalMs, ct).ConfigureAwait(false);
             if (decision == "admitted")
             {
                 break;
@@ -62,7 +62,13 @@ public sealed class IndexerHealthGate
                 throw new IndexerTransientException("Indexer admission deferred: " + decision) { HealthStatus = "skip_" + decision };
             }
 
-            await Task.Delay(100, ct).ConfigureAwait(false);
+            // 'budget' waits for a fixed next_at: sleep until it (by the DB clock) instead of
+            // polling every 100 ms — same admission latency, a fraction of the round trips.
+            // 'busy' / 'priority' can clear early (a lease released on completion), so they
+            // keep the 100 ms step.
+            var remaining = 2000 - waiting.ElapsedMilliseconds;
+            var sleepMs = decision == "budget" && waitMs > 0 ? Math.Clamp(waitMs + 5, 20, Math.Max(20, remaining)) : 100;
+            await Task.Delay(TimeSpan.FromMilliseconds(sleepMs), ct).ConfigureAwait(false);
         }
 
         var sw = Stopwatch.StartNew();

@@ -33,6 +33,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   full-page shelf, each with Pin to Home (`GET /Plugins/PhantomLibrary/Shelves/Catalog`).
 
 ### Fixed
+- Database load from background workers (measured on prod-shaped data, Postgres):
+  - Stale-available eager re-probe sweep ran on every availability tick (~every 6 s) at
+    ~1.05 s, holding the plugin's DB write lock, and usually promoted nothing. It now runs at
+    most every 5 min, with one equivalent anti-join instead of three subqueries (0.6 s).
+  - Magnet-cache background sweep re-walked the whole availability primary key every tick
+    (~2.1M rows, ~0.5 s). New additive partial index `idx_availability_available_walk`
+    (expand step `query_perf_indexes_v1`, `CREATE INDEX CONCURRENTLY IF NOT EXISTS`) plus a
+    resume cursor: ~25 ms per tick.
+  - Indexer admission: the no-op `INSERT ... ON CONFLICT DO NOTHING` ran on every attempt
+    (~7.9M in 2.6 days); now once per key per process. Waiting on a fixed per-indexer budget
+    sleeps until it opens instead of polling every 100 ms (busy / priority still poll, so a
+    lease released early is picked up just as fast).
 - Full-page shelves were slow on first open (1–8 s): each shelf rebuilt EVERY uncapped shelf of
   its media type and kept one. The uncapped row set is now built once per (user, media type) and
   cached stale-while-revalidate (fresh 10 min, served up to 2 h while one background rebuild

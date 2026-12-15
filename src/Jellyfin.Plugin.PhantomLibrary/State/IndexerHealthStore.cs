@@ -24,6 +24,10 @@ public sealed class IndexerHealthStore
     private readonly Func<CancellationToken, Task<DbConnection>> _open;
     private readonly bool _postgres;
 
+    // Keys whose row this process has already ensured: the row is never deleted, so the
+    // per-attempt INSERT ... ON CONFLICT DO NOTHING (millions of no-op writes) runs once per key.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _ensured = new(StringComparer.Ordinal);
+
     public IndexerHealthStore(PhantomDb db) : this(db.OpenIndexerHealthConnectionAsync, db.Backend == PhantomDbBackend.Postgres) { }
 
     internal IndexerHealthStore(Func<CancellationToken, Task<DbConnection>> open, bool postgres)
@@ -38,14 +42,26 @@ public sealed class IndexerHealthStore
         : "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
 
     internal async Task<string> TryAcquireAsync(string key, string owner, bool interactive, int intervalMs, CancellationToken ct)
+        => (await TryAcquireWithWaitAsync(key, owner, interactive, intervalMs, ct).ConfigureAwait(false)).Decision;
+
+    /// <summary>
+    /// Admission attempt. When not admitted for 'busy' / 'budget' / 'priority', also returns how
+    /// long (ms, by the database clock) until the blocking deadline passes, so a waiter can sleep
+    /// until then instead of polling.
+    /// </summary>
+    internal async Task<(string Decision, long WaitMs)> TryAcquireWithWaitAsync(string key, string owner, bool interactive, int intervalMs, CancellationToken ct)
     {
         await using var conn = await _open(ct).ConfigureAwait(false);
         await using var cmd = conn.CreateCommand();
         cmd.AddWithValue("key", key);
         cmd.AddWithValue("owner", owner);
         cmd.AddWithValue("interval", intervalMs);
-        cmd.CommandText = "INSERT INTO indexer_health (indexer_key) VALUES (@key) ON CONFLICT (indexer_key) DO NOTHING";
-        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        if (!_ensured.ContainsKey(key))
+        {
+            cmd.CommandText = "INSERT INTO indexer_health (indexer_key) VALUES (@key) ON CONFLICT (indexer_key) DO NOTHING";
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            _ensured.TryAdd(key, 0);
+        }
         if (interactive)
         {
             cmd.CommandText = $"UPDATE indexer_health SET interactive_until={Now}+2000 WHERE indexer_key=@key";
@@ -61,14 +77,24 @@ public sealed class IndexerHealthStore
             RETURNING owner";
         if (await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is not null)
         {
-            return "admitted";
+            return ("admitted", 0);
         }
 
         cmd.CommandText = $@"SELECT CASE WHEN backoff_until>{Now} THEN 'backoff'
             WHEN lease_until>{Now} THEN 'busy'
-            WHEN interactive_until>{Now} THEN 'priority' ELSE 'budget' END
+            WHEN interactive_until>{Now} THEN 'priority' ELSE 'budget' END,
+            CASE WHEN lease_until>{Now} THEN lease_until-{Now}
+            WHEN interactive_until>{Now} THEN interactive_until-{Now}
+            WHEN next_at>{Now} THEN next_at-{Now} ELSE 0 END
             FROM indexer_health WHERE indexer_key=@key";
-        return (string)(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            _ensured.TryRemove(key, out _);
+            return ("budget", 0);
+        }
+
+        return (reader.GetString(0), Convert.ToInt64(reader.GetValue(1), System.Globalization.CultureInfo.InvariantCulture));
     }
 
     internal async Task CompleteAsync(string key, string owner, string status, long latencyMs, long retryAfterMs, CancellationToken ct, int intervalMs = 1000)
