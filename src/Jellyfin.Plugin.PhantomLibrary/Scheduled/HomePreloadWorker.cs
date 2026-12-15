@@ -42,6 +42,17 @@ public sealed class HomePreloadWorker : BackgroundService
         try
         {
             await Task.Delay(StartupDelay, stoppingToken).ConfigureAwait(false);
+
+            // Streaming-service / network shelves come from the collection refresher, which needs
+            // a few minutes after startup; preloading before it settles would cache shelves
+            // without them. Wait until membership has been unchanged for a minute (max 15 min).
+            var collections = _services.GetRequiredService<Library.ProviderCollectionStore>();
+            var waitedUntil = DateTime.UtcNow + TimeSpan.FromMinutes(15);
+            while (DateTime.UtcNow < waitedUntil
+                && (collections.Version == 0 || DateTime.UtcNow - collections.ChangedAt < TimeSpan.FromMinutes(1)))
+            {
+                await Task.Delay(TimeSpan.FromSeconds(15), stoppingToken).ConfigureAwait(false);
+            }
             while (!stoppingToken.IsCancellationRequested)
             {
                 var started = DateTimeOffset.UtcNow;

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Linq;
+using System.Threading;
 
 namespace Jellyfin.Plugin.PhantomLibrary.Library;
 
@@ -158,6 +159,20 @@ public sealed record ProviderCollectionSnapshot(
 public sealed class ProviderCollectionStore
 {
     private readonly ConcurrentDictionary<string, ProviderCollectionSnapshot> _snapshots = new(StringComparer.Ordinal);
+    private long _version;
+    private long _changedAtTicks;
+
+    /// <summary>Gets a counter that changes whenever any collection's membership changes (cache key for built shelves).</summary>
+    public long Version => Interlocked.Read(ref _version);
+
+    /// <summary>Gets when membership last changed (UTC; MinValue before the first refresh).</summary>
+    public DateTime ChangedAt => new(Interlocked.Read(ref _changedAtTicks), DateTimeKind.Utc);
+
+    private void Changed()
+    {
+        Interlocked.Increment(ref _version);
+        Interlocked.Exchange(ref _changedAtTicks, DateTime.UtcNow.Ticks);
+    }
 
     /// <summary>Gets all current snapshots in definition order of insertion.</summary>
     public IReadOnlyList<ProviderCollectionSnapshot> All
@@ -168,6 +183,7 @@ public sealed class ProviderCollectionStore
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         _snapshots[snapshot.Definition.Key] = snapshot;
+        Changed();
     }
 
     /// <summary>Drops collections no longer configured.</summary>
@@ -179,6 +195,7 @@ public sealed class ProviderCollectionStore
             if (!keep.Contains(key))
             {
                 _snapshots.TryRemove(key, out _);
+                Changed();
             }
         }
     }
