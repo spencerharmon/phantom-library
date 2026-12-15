@@ -555,6 +555,12 @@ public sealed class PhantomLibraryShelvesController : ControllerBase
                     ? (_shows is null ? Array.Empty<CuratedRow>() : await _shows.BuildShelfRowsAsync(userId, int.MaxValue, includeUnavailable, collections, CancellationToken.None).ConfigureAwait(false))
                     : (_movies is null ? Array.Empty<CuratedRow>() : await _movies.BuildShelfRowsAsync(userId, int.MaxValue, includeUnavailable, collections, CancellationToken.None).ConfigureAwait(false));
                 var entry = new FullRows(rows, DateTimeOffset.UtcNow);
+
+                // Convert every shelf now (off the request path) so opening any of them is a slice.
+                foreach (var row in rows)
+                {
+                    entry.MembersOf(row.Key, ToShelfItem);
+                }
                 while (FullRowsCache.Count >= FullRowsMaxEntries)
                 {
                     var oldest = FullRowsCache.OrderBy(kv => kv.Value.BuiltAt).FirstOrDefault();
